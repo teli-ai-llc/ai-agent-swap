@@ -8,6 +8,8 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
+from claude_swap.oauth import PRIMARY_MODEL
+
 
 def account_catalog(payload: dict, records: dict, *, scope: str = "all", search: str = "") -> dict:
     """Add ownership metadata without altering the original list payload."""
@@ -56,7 +58,7 @@ def _usage_cell(window: dict | None, cached: bool, now: float, live: bool = True
 def print_catalog(payload: dict) -> None:
     console = Console(highlight=False)
     table = Table(box=None, padding=(0, 1), expand=False)
-    for name in ("#", "Account", "Owner", "Sharing", "5h used", "7d used", "Status"):
+    for name in ("#", "Account", "Owner", "Sharing", f"{PRIMARY_MODEL} used", "7d used", "Status"):
         table.add_column(name, overflow="ellipsis", no_wrap=True)
     pick = payload.get("bestPick") or {}
     now = time.time()
@@ -67,9 +69,16 @@ def print_catalog(payload: dict) -> None:
         usage = row.get("usage") or row.get("lastGoodUsage") or {}
         cached = not row.get("usage") and bool(row.get("lastGoodUsage"))
         live = row.get("usageStatus") in ("ok", "unavailable")
+        # The model's weekly limit first (it is the one that runs out), then
+        # the account-wide 7-day one.
+        model = next(
+            (w for w in usage.get("scoped") or []
+             if str(w.get("name", "")).lower() == PRIMARY_MODEL.lower()),
+            None,
+        )
         percentages = [
-            _usage_cell(usage.get(window), cached, now, live)
-            for window in ("fiveHour", "sevenDay")
+            _usage_cell(window, cached, now, live)
+            for window in (model, usage.get("sevenDay"))
         ]
         status = "Auto-switch off" if row.get("disabled") else row["usageStatus"].replace("_", " ")
         if pick.get("number") == row["number"]:

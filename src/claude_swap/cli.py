@@ -792,7 +792,7 @@ def _auto_command(argv: list[str]) -> None:
         prog="cswap auto",
         description=(
             "Automatically switch accounts when the active one nears its "
-            "5h/7d rate limit. Runs a foreground polling loop; use --once "
+            "weekly rate limit. Runs a foreground polling loop; use --once "
             "for a single tick (cron-friendly)."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -835,7 +835,7 @@ Defaults live in settings.json in the backup root; flags override them.
         type=float,
         metavar="PCT",
         help=(
-            "Switch when the active account's binding 5h/7d window reaches "
+            "Switch when the active account's binding weekly window reaches "
             "this utilization (50-99.9; default 90)"
         ),
     )
@@ -850,7 +850,7 @@ Defaults live in settings.json in the backup root; flags override them.
         metavar="NAMES",
         help=(
             "Also switch when a per-model weekly limit is hit, not just the "
-            "account-wide 5h/7d windows. One name or a comma-separated list "
+            "account-wide 7-day window. One name or a comma-separated list "
             "(e.g. Fable, Opus, Sonnet, Haiku, or 'Fable,Opus'), or 'all' "
             "for every per-model window an account reports"
         ),
@@ -1415,7 +1415,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         choices=["best", "next-available"],
         metavar="{best,next-available}",
         help=(
-            "With bare 'switch': pick the target by remaining 5h/7d quota. "
+            "With bare 'switch': pick the target by remaining quota. "
             "'best' jumps to the account with the most headroom; "
             "'next-available' rotates to the next account, skipping any at their limit"
         ),

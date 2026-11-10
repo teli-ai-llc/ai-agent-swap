@@ -28,7 +28,7 @@ let DATA_DIR = env["CSWAP_PANEL_DATA_DIR"] ?? "\(HOME)/.claude-swap-backup"
 let COLS = 132           // the table's columns at full width
 let MAX_ROWS = 14        // account rows shown before the table scrolls
 let BROWSER_CHROME = 12  // heading (2) + summary (2) + scope tabs (3) + search (4) + table header (1)
-let DETAIL_ROWS = 10     // selected account: border + padding (3) + card (4) + ★ line + legend + spare
+let DETAIL_ROWS = 9      // selected account: border + padding (3) + card (3: header, Fable, 7d) + ★ line + legend + spare
 let FOOTER_ROWS = 1
 
 func resolveCswap() -> String? {

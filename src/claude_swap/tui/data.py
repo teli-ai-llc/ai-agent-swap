@@ -93,7 +93,7 @@ def sentinel_label(sentinel: str) -> str:
 
 
 def window_pct(last_good: dict | None, key: str) -> float | None:
-    """Utilization pct of one window ("five_hour"/"seven_day"), if known."""
+    """Utilization pct of one top-level window ("seven_day"), if known."""
     if not isinstance(last_good, dict):
         return None
     window = last_good.get(key)
@@ -154,7 +154,7 @@ def reset_clock(window: dict | None, now: float) -> str | None:
 
 
 def window_reset_text(last_good: dict | None, key: str, now: float) -> str | None:
-    """`reset_text` for one of the top-level 5h/7d windows."""
+    """`reset_text` for one top-level window ("seven_day")."""
     if not isinstance(last_good, dict):
         return None
     return reset_text(last_good.get(key), now)

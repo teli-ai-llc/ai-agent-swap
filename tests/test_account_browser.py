@@ -179,6 +179,39 @@ def _usage_entry(pct5, pct7, hours7, *, age=0.0):
     return UsageEntry(last_good=usage, fetched_at=now - age, age_s=age)
 
 
+@pytest.mark.asyncio
+async def test_table_shows_the_fable_and_seven_day_limits_only(tmp_path):
+    """The 5-hour limit is gone: the usage columns are Fable, then 7d."""
+    from tests.test_tui import make_entry
+
+    fake = FakeSwitcher(
+        [
+            make_account(1, active=True, entry=make_entry(33.0, 18.0, fable=42.0)),
+            make_account(2, entry=make_entry(33.0, 61.0)),  # reports no Fable limit
+        ],
+        tmp_path,
+    )
+    app = CswapApp(fake)
+    async with app.run_test(size=(132, 36)) as pilot:
+        await settle(pilot)
+        table = app.screen.query_one(DataTable)
+        labels = [column.label.plain for column in table.columns.values()]
+        assert labels == [
+            "Account", "Owner", "Sharing",
+            "Fable used · resets", "7d used · resets", "Status",
+        ]
+        # every header fits its column: nothing is cut off
+        assert all(
+            len(column.label.plain) <= column.width for column in table.columns.values()
+        )
+        first = [str(getattr(cell, "plain", cell)) for cell in table.get_row("1")]
+        assert first[3].startswith("42% · ") and first[4].startswith("18% · ")
+        second = [str(getattr(cell, "plain", cell)) for cell in table.get_row("2")]
+        assert second[3] == "—" and second[4].startswith("61% · ")
+        # the old reading's 5-hour 33% is nowhere on screen
+        assert not any("33%" in cell for cell in first + second)
+
+
 def test_status_says_why_and_when_a_blocked_account_is_back():
     from claude_swap import recommend
     from claude_swap.tui.browser import account_state

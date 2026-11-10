@@ -35,12 +35,12 @@ MenuEntries = list[tuple[str, str]]  # (label, action_id)
 _BACK = ("← back", "back")
 
 
-# Rows one full account card takes (header + 5h + 7d + one per-model row),
+# Rows one full account card takes (header + the Fable row + the 7d row),
 # the blank row between cards (AccountsPanel.render), and the scroll
 # container's own padding + bottom border (cswap.tcss #accounts-scroll).
 # The menu bar panel (panel/…/main.swift) sizes its popover from the same
 # numbers — keep them in sync.
-CARD_ROWS = 4
+CARD_ROWS = 3
 CARD_GAP = 1
 PANEL_CHROME = 3
 

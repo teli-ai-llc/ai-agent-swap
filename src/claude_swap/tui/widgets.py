@@ -11,12 +11,13 @@ stale-measurement dimming.
 from __future__ import annotations
 
 import time
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from rich.text import Text
 from textual.widgets import ListItem, Static
 
-from claude_swap import pace, recommend
+from claude_swap import oauth, pace, recommend
 from claude_swap.json_output import USAGE_API_KEY
 from claude_swap.models import AccountSnapshot
 from claude_swap.rules import AccountRule, resolve_rule, week_progress
@@ -97,7 +98,7 @@ def usage_bar(
     elapsed: float | None = None,
     palette: Palette = Palette.DARK,
 ) -> Text:
-    """One full bar line: ``5h ━━━━╸──│──┃──  47%  resets in 2h 13m · 20:39``."""
+    """One full bar line: ``7d ━━━━╸──│──┃──  47%  resets in 2d 13h · Nov 16 20:39``."""
     text = Text()
     text.append(f"{label} ", style=palette.muted)
     text.append(bar_cells(
@@ -147,10 +148,10 @@ def usage_rows(
     (``resets 2h 13m · 20:39``) for rows that have room; otherwise it equals
     ``suffix``. Only windows the account actually has produce a row — an
     annual plan without a 7-day window simply has no 7d line. Order matches
-    the CLI: spend, 5h, 7d, then per-model scoped windows (e.g. "Fable"),
-    the latter marked ``(!)`` at/over their limit. The weekly (7d) and scoped
-    rows also carry a "(ahead of pace)" marker when meaningfully ahead of the
-    week's expected usage (issue #125) — never the 5h row.
+    the CLI (``oauth.display_windows``): spend, the per-model weekly windows
+    (e.g. "Fable"), marked ``(!)`` at/over their limit, then 7d. Every one of
+    them is weekly, so each carries a "(ahead of pace)" marker when
+    meaningfully ahead of the week's expected usage (issue #125).
     """
     if not isinstance(last_good, dict):
         return []
@@ -163,30 +164,17 @@ def usage_rows(
         suffix = f"{reset}  {amounts}" if reset else amounts
         suffix_full = f"{reset_full}  {amounts}" if reset_full else amounts
         rows.append(("$$", float(spend["pct"]), suffix, suffix_full))
-    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
-        window = last_good.get(key)
-        if window:
-            reset, reset_full = _reset_parts(window, now)
-            suffix, suffix_full = reset or "", reset_full or ""
-            if key == "seven_day":
-                marker = _pace_suffix(window, fetched_at)
-                if marker:
-                    suffix = f"{suffix}  {marker}" if suffix else marker
-                    suffix_full = f"{suffix_full}  {marker}" if suffix_full else marker
-            rows.append((label, float(window["pct"]), suffix, suffix_full))
-    for window in last_good.get("scoped") or []:
+    for key, label, window in oauth.display_windows(last_good):
         pct = float(window["pct"])
-        suffix, suffix_full = _reset_parts(window, now)
-        suffix, suffix_full = suffix or "", suffix_full or ""
-        if pct >= 100:
-            suffix = f"{suffix}  (!)" if suffix else "(!)"
-            suffix_full = f"{suffix_full}  (!)" if suffix_full else "(!)"
-        else:
-            marker = _pace_suffix(window, fetched_at)
-            if marker:
-                suffix = f"{suffix}  {marker}" if suffix else marker
-                suffix_full = f"{suffix_full}  {marker}" if suffix_full else marker
-        rows.append((window["name"], pct, suffix, suffix_full))
+        reset, reset_full = _reset_parts(window, now)
+        suffix, suffix_full = reset or "", reset_full or ""
+        # A maxed model is the usual reason to switch, so it is flagged.
+        maxed = key == "scoped" and pct >= 100
+        marker = "(!)" if maxed else _pace_suffix(window, fetched_at)
+        if marker:
+            suffix = f"{suffix}  {marker}" if suffix else marker
+            suffix_full = f"{suffix_full}  {marker}" if suffix_full else marker
+        rows.append((label, pct, suffix, suffix_full))
     return rows
 
 
@@ -210,10 +198,7 @@ def usage_row_elapsed(last_good: dict | None, now: float) -> list[float | None]:
     out: list[float | None] = []
     if last_good.get("spend"):
         out.append(None)
-    for key, period in (("five_hour", recommend.FIVE_HOUR_S), ("seven_day", recommend.WEEK_S)):
-        if last_good.get(key):
-            out.append(window_elapsed(last_good[key], period, now))
-    for window in last_good.get("scoped") or []:
+    for _key, _label, window in oauth.display_windows(last_good):
         out.append(window_elapsed(window, recommend.WEEK_S, now))
     return out
 
@@ -240,19 +225,20 @@ def pick_reason(number: str | None, outlooks: dict, now: float) -> str | None:
     return recommend.reason(outlooks[number], now)
 
 
-def _over_hard_limit(acc: AccountSnapshot, now: float) -> bool:
-    """Whether the account's 5h/7d usage has reached its own hard limit
-    (a pace-bound one resolved against the week at ``now``)."""
+def _over_hard_limit(
+    acc: AccountSnapshot, now: float, models: Sequence[str] = ()
+) -> bool:
+    """Whether the account's usage has reached its own hard limit (a
+    pace-bound one resolved against the week at ``now``): the 7-day window,
+    plus each per-model limit auto-switch is set to watch (``models``, e.g.
+    Fable) — the same windows the engine holds the limit against."""
     rule = resolve_rule(acc.rule, acc.usage.last_good, now)
     if rule.hard_limit >= 100.0:
         return False
     pcts = [
-        p
-        for p in (
-            data.window_pct(acc.usage.last_good, "five_hour"),
-            data.window_pct(acc.usage.last_good, "seven_day"),
-        )
-        if p is not None
+        pct
+        for label, pct, _resets in oauth.relevant_windows(acc.usage.last_good, models)
+        if label != "5h"
     ]
     return bool(pcts) and max(pcts) >= rule.hard_limit
 
@@ -277,13 +263,16 @@ def account_card_text(
     now: float | None = None,
     palette: Palette = Palette.DARK,
     pick: str | None = None,
+    models: Sequence[str] = (),
 ) -> Text:
     """The full account card: header line + per-window bar rows. The bars
     carry the account's own swap threshold tick and, if it has one, a
     critical-colored hard-limit tick (rules.py), plus a time marker. ``pick``
     is set (the recommendation's reason, recommend.py) when this account is
     the best pick: its number gets a ★ in place of padding, so the card keeps
-    its height, which the menu bar panel's sizing relies on."""
+    its height, which the menu bar panel's sizing relies on. ``models`` are
+    the per-model limits auto-switch watches: the hard-limit marker counts
+    them too."""
     now = now if now is not None else time.time()
 
     text = Text()
@@ -313,7 +302,7 @@ def account_card_text(
     chips = rule_chips(acc.rule, threshold, _progress_for(acc, now))
     if chips:
         meta.append(chips, style=palette.muted)
-    if _over_hard_limit(acc, now):
+    if _over_hard_limit(acc, now, models):
         if meta:
             meta.append("   ")
         meta.append("⛔ over hard limit", style=f"bold {palette.sev_crit}")
@@ -373,7 +362,7 @@ def account_card_text(
     row_overhead = 4 + label_width + 1 + bar_width + 5 + 2
     for (label, pct, suffix, suffix_full), row_elapsed in zip(rows, elapsed):
         # per-row: show the absolute clock only where it fits, so a long
-        # spend row degrading doesn't cost the 5h/7d rows their clocks
+        # spend row degrading doesn't cost the Fable/7d rows their clocks
         if suffix_full != suffix and row_overhead + len(suffix_full) <= width:
             suffix = suffix_full
         text.append("\n    ")
@@ -395,13 +384,13 @@ def account_card_text(
 
 def mini_account_text(
     acc: AccountSnapshot, now: float, *, palette: Palette = Palette.DARK,
-    pick: bool = False,
+    pick: bool = False, models: Sequence[str] = (),
 ) -> Text:
     """One minimized line for an inactive account.
 
-    ``2  work@acme.dev [personal]   5h 92% (2h 13m) · 7d 63% (3d 4h)`` —
+    ``2  work@acme.dev [personal]   Fable 92% (2d 13h) · 7d 63% (3d 4h)`` —
     severity-colored pcts, each with its reset countdown, and a maxed
-    per-model window as ``Fable (!)``. Sentinel states show their label
+    per-model window as ``Fable 100% (!)``. Sentinel states show their label
     instead. ``pick`` marks the recommended account with a ★.
     """
     text = Text(no_wrap=True, overflow="ellipsis")
@@ -420,7 +409,7 @@ def mini_account_text(
     chips = rule_chips(acc.rule, None, _progress_for(acc, now))
     if chips:
         text.append(f"  {chips}", style=palette.muted)
-    if _over_hard_limit(acc, now):
+    if _over_hard_limit(acc, now, models):
         text.append("  ⛔ hard limit", style=f"bold {palette.sev_crit}")
     text.append("   ")
 
@@ -434,10 +423,7 @@ def mini_account_text(
     fetched_at = acc.usage.fetched_at
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
     parts = 0
-    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
-        window = last_good.get(key) if isinstance(last_good, dict) else None
-        if not window:
-            continue
+    for key, label, window in oauth.display_windows(last_good):
         pct = float(window["pct"])
         if parts:
             text.append(" · ", style=palette.track)
@@ -447,20 +433,12 @@ def mini_account_text(
         countdown = data.reset_countdown(window, now)
         if countdown:
             text.append(f" ({countdown})", style=palette.muted)
-        if key == "seven_day" and pct < 100:
+        if key == "scoped" and pct >= 100:
+            text.append(" (!)", style=palette.sev_crit)
+        elif pct < 100:
             result = pace.compute_pace(window, fetched_at=fetched_at)
             if result and result.ahead:
                 text.append(" (ahead)", style=palette.sev_warn)
-        parts += 1
-    maxed = [
-        w["name"]
-        for w in (last_good.get("scoped") or [] if isinstance(last_good, dict) else [])
-        if float(w["pct"]) >= 100
-    ]
-    for name in maxed:
-        if parts:
-            text.append(" · ", style=palette.track)
-        text.append(f"{name} (!)", style=palette.sev_crit)
         parts += 1
     if not parts:
         text.append("usage unknown", style=palette.muted)
@@ -500,6 +478,7 @@ class AccountsPanel(Static):
         blocks: list[Text] = []
         minis = getattr(app, "inactive_cards", "full") == "mini"
         picked, outlooks = best_pick(app, snap, now)
+        models = getattr(app, "routing_models", ())
         for acc in snap.accounts:
             if not acc.is_active and not self._show_inactive:
                 continue
@@ -510,11 +489,14 @@ class AccountsPanel(Static):
                         acc, width, threshold=app.threshold_pct, now=now,
                         palette=palette,
                         pick=pick_reason(picked, outlooks, now) if is_pick else None,
+                        models=models,
                     )
                 )
             else:
                 blocks.append(
-                    mini_account_text(acc, now, palette=palette, pick=is_pick)
+                    mini_account_text(
+                        acc, now, palette=palette, pick=is_pick, models=models
+                    )
                 )
         if not blocks:
             return Text("no active managed login", style=palette.muted)
@@ -546,6 +528,7 @@ class AccountCard(Static):
         return account_card_text(
             self._acc, self.size.width or 80, threshold=self._threshold,
             palette=Palette.from_theme(self.app.current_theme),
+            models=getattr(self.app, "routing_models", ()),
         )
 
 

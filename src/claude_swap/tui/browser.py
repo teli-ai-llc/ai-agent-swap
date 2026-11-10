@@ -9,10 +9,10 @@ from textual.binding import Binding
 from textual.containers import Horizontal, VerticalScroll
 from textual.widgets import Button, DataTable, Footer, Input, ListView, Static
 
-from claude_swap import recommend
+from claude_swap import oauth, recommend
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.tui.dashboard import DashboardScreen, MenuEntries
-from claude_swap.tui.data import reset_countdown, sentinel_label, window_pct
+from claude_swap.tui.data import reset_countdown, sentinel_label
 from claude_swap.tui.theme import Palette
 from claude_swap.tui.widgets import account_card_text, best_pick, pick_reason
 
@@ -94,7 +94,8 @@ class BrowserDashboardScreen(DashboardScreen):
     async def on_mount(self) -> None:
         table = self.query_one(DataTable)
         for name, width in (("Account", 28), ("Owner", 6), ("Sharing", 12),
-                            ("5h used · resets", 16), ("7d used · resets", 16),
+                            (f"{oauth.PRIMARY_MODEL} used · resets", 19),
+                            ("7d used · resets", 16),
                             ("Status", 28)):
             table.add_column(name, width=width)
         table.focus()
@@ -159,7 +160,7 @@ class BrowserDashboardScreen(DashboardScreen):
                 Text(name, style=palette.accent if acc.is_active else palette.foreground),
                 "Yours" if acc.is_mine else "Team",
                 sharing,
-                self._usage_cell(acc, "five_hour", palette, now),
+                self._usage_cell(acc, oauth.PRIMARY_MODEL, palette, now),
                 self._usage_cell(acc, "seven_day", palette, now),
                 Text("★ Best pick", style=f"bold {palette.sev_ok}")
                 if acc.number == picked
@@ -192,20 +193,27 @@ class BrowserDashboardScreen(DashboardScreen):
     def _usage_cell(
         acc: AccountSnapshot, key: str, palette: Palette, now: float | None = None
     ) -> Text:
-        """``47% · 2h 13m``: used, then the countdown to that window's reset.
+        """``47% · 2d 13h``: used, then the countdown to that window's reset.
+        ``key`` is ``"seven_day"`` or a per-model limit's name (``"Fable"``).
         A window whose reset already passed reads 0% (recommend.py) until
         the next fetch confirms it."""
         now = time.time() if now is None else now
         last_good = None if acc.usage.sentinel else acc.usage.last_good
         projected, _ = recommend.project_resets(last_good, now)
-        pct = window_pct(projected, key)
-        if pct is None:
+        window = None
+        if isinstance(projected, dict):
+            window = (
+                projected.get(key) if key == "seven_day"
+                else oauth.scoped_window(projected, key)
+            )
+        pct = window.get("pct") if isinstance(window, dict) else None
+        if not isinstance(pct, (int, float)):
             return Text("—", style=palette.muted)
         text = Text(
             f"{pct:.0f}%{' *' if not acc.usage.fresh(now) else ''}",
             style=palette.severity(pct),
         )
-        countdown = reset_countdown(projected.get(key), now)
+        countdown = reset_countdown(window, now)
         if countdown:
             text.append(f" · {countdown}", style=palette.muted)
         return text
@@ -226,6 +234,7 @@ class BrowserDashboardScreen(DashboardScreen):
             acc, max(30, self.size.width - 8), threshold=self.app.threshold_pct,
             palette=palette, now=now,
             pick=pick_reason(picked, outlooks, now) if acc.number == picked else None,
+            models=getattr(self.app, "routing_models", ()),
         )
         if acc.number == picked:
             text.append(f"\n    ★ {pick_reason(picked, outlooks, now)}", style=palette.sev_ok)

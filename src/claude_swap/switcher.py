@@ -150,30 +150,21 @@ def _format_usage_lines(usage: dict, fetched_at: float | None = None) -> list[st
             rows.append(("$$", f"{pct:>3.0f}%   resets {cell[1]:<12}  ${used:,.2f} / ${limit:,.2f}"))
         else:
             rows.append(("$$", f"{pct:>3.0f}%   ${used:,.2f} / ${limit:,.2f}"))
-    for label, w in (("5h", usage.get("five_hour")), ("7d", usage.get("seven_day"))):
-        if w:
-            # Pace only applies to the weekly (7d) window, never 5h (issue #125).
-            marker = _pace_marker(w, fetched_at) if label == "7d" else ""
-            if w.get("rolled"):
-                marker = "  (just reset)"
-            cell = oauth.fresh_reset_strings(w) if w.get("resets_at") or not w.get("rolled") else None
-            if cell:
-                countdown, clock = cell
-                rows.append((label, f"{w['pct']:>3.0f}%   resets {clock:<12}  in {countdown}{marker}"))
-            else:
-                rows.append((label, f"{w['pct']:>3.0f}%{marker}"))
-    for w in usage.get("scoped") or []:
-        # Per-model weekly limits (e.g. Fable). Flag ones at/over the limit so a
-        # maxed model — the usual reason to switch — stands out.
-        marker = "  (!)" if w["pct"] >= 100 else _pace_marker(w, fetched_at)
+    # Per-model weekly limits (Fable first), then the account-wide 7-day one
+    # (oauth.display_windows). The 5-hour limit is gone and never listed.
+    for key, label, w in oauth.display_windows(usage):
+        # Flag a model at/over its limit so a maxed model — the usual reason
+        # to switch — stands out.
+        maxed = key == "scoped" and w["pct"] >= 100
+        marker = "  (!)" if maxed else _pace_marker(w, fetched_at)
         if w.get("rolled"):
             marker = "  (just reset)"
         cell = oauth.fresh_reset_strings(w)
         if cell:
             countdown, clock = cell
-            rows.append((w["name"], f"{w['pct']:>3.0f}%   resets {clock:<12}  in {countdown}{marker}"))
+            rows.append((label, f"{w['pct']:>3.0f}%   resets {clock:<12}  in {countdown}{marker}"))
         else:
-            rows.append((w["name"], f"{w['pct']:>3.0f}%{marker}"))
+            rows.append((label, f"{w['pct']:>3.0f}%{marker}"))
     width = max((len(label) for label, _ in rows), default=0) + 1  # label + ':'
     return [f"{label + ':':<{width}} {body}" for label, body in rows]
 
@@ -6096,14 +6087,14 @@ class ClaudeAccountSwitcher:
 
         Args:
             strategy: Usage-aware target selection. ``"best"`` jumps to the
-                  switchable account with the most remaining 5h/7d quota instead
+                  switchable account with the most remaining quota instead
                   of advancing the rotation; ``"next-available"`` rotates to the
-                  next account, skipping any currently at its 5h/7d limit. ``None``
+                  next account, skipping any currently at its limit. ``None``
                   (the default) performs a plain rotation.
             models: Per-model weekly windows folded into every usage
                   comparison of the usage-aware strategies (parsed display
                   names, or the ``all`` sentinel — see
-                  ``oauth.relevant_windows``). Empty = 5h/7d only.
+                  ``oauth.relevant_windows``). Empty = the 7-day window only.
             model_source: Where ``models`` came from (``"cli"`` or
                   ``"autoswitch.model"``) — announced up front so a config
                   fallback silently steering the pick is impossible.
@@ -6317,7 +6308,7 @@ class ClaudeAccountSwitcher:
                 return None
             if note == "exhausted":
                 # With model limits in play the binding window may be scoped.
-                limits_label = "usage limits" if models else "5h/7d limit"
+                limits_label = "usage limits" if models else "7d limit"
                 if json_output:
                     return self._switch_noop(
                         strategy=strategy_label, reason="candidates-exhausted",
@@ -6390,12 +6381,12 @@ class ClaudeAccountSwitcher:
                 headroom = cap_headroom(raw_headroom, candidate_rule)
                 if headroom is not None and headroom <= 0:
                     skipped_exhausted.append(candidate)
-                    label = "5h/7d"
+                    label = "7d"
                     if raw_headroom is not None and raw_headroom > 0:
-                        # Only the slot's own rule binds: say so, not "5h/7d".
+                        # Only the slot's own rule binds: say so, not "7d".
                         label = f"hard limit {candidate_rule.hard_limit:.10g}%"
                     elif models:
-                        # Name what actually binds ("Fable", "5h/Fable", ...)
+                        # Name what actually binds ("Fable", "7d/Fable", ...)
                         # so a config-driven skip is never mysterious.
                         at = [
                             name
@@ -6420,8 +6411,8 @@ class ClaudeAccountSwitcher:
         # account would not help, so stay on the current one instead.
         if next_account is None and skipped_exhausted:
             # With model limits in play the binding window may be a scoped
-            # one (the per-skip lines name it), so don't claim "5h/7d".
-            limits_label = "usage limits" if models else "5h/7d limit"
+            # one (the per-skip lines name it), so don't claim "7d".
+            limits_label = "usage limits" if models else "7d limit"
             if json_output:
                 return self._switch_noop(
                     strategy=strategy_label, reason="candidates-exhausted",

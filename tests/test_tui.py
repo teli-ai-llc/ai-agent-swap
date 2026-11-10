@@ -48,8 +48,15 @@ def make_entry(
     age_s: float = 5.0,
     scoped: list[tuple[str, float]] | None = None,
     spend: dict | None = None,
+    fable: float | None = None,
 ) -> UsageEntry:
-    """``pct5``/``pct7`` of None omit that window (e.g. annual plans lack 7d)."""
+    """``pct5``/``pct7`` of None omit that window (e.g. annual plans lack 7d).
+
+    ``pct5`` is the removed 5-hour limit: old cached readings still carry
+    it, the routing engine still reads it, and no display shows it. What a
+    display shows is ``fable`` (shorthand for a ``scoped`` Fable window) and
+    the 7-day window.
+    """
     if sentinel is not None:
         return UsageEntry(sentinel=sentinel)
     last_good: dict = {}
@@ -57,6 +64,8 @@ def make_entry(
         last_good["five_hour"] = {"pct": pct5, "resets_at": _iso_in(7200)}
     if pct7 is not None:
         last_good["seven_day"] = {"pct": pct7, "resets_at": _iso_in(86400 * 3)}
+    if fable is not None:
+        scoped = [("Fable", fable), *(scoped or [])]
     if scoped is not None:
         last_good["scoped"] = [
             {"name": name, "pct": pct, "resets_at": _iso_in(86400 * 2)}
@@ -499,17 +508,29 @@ class TestUsageRows:
     def test_absent_window_produces_no_row(self):
         from claude_swap.tui.widgets import usage_rows
 
-        entry = make_entry(pct5=47.0, pct7=None)  # annual plan: no 7d window
+        entry = make_entry(fable=47.0, pct7=None)  # annual plan: no 7d window
         labels = [label for label, *_ in usage_rows(entry.last_good, time.time())]
-        assert labels == ["5h"]
+        assert labels == ["Fable"]
+
+    def test_the_removed_five_hour_limit_gets_no_row(self):
+        from claude_swap.tui.widgets import usage_row_elapsed, usage_rows
+
+        # an old cached reading still carries five_hour; it is not shown
+        entry = make_entry(pct5=47.0, pct7=10.0)
+        now = time.time()
+        assert [label for label, *_ in usage_rows(entry.last_good, now)] == ["7d"]
+        assert len(usage_row_elapsed(entry.last_good, now)) == 1
+        only_5h = make_entry(pct5=47.0, pct7=None)
+        assert usage_rows(only_5h.last_good, now) == []
 
     def test_scoped_models_and_over_limit_marker(self):
         from claude_swap.tui.widgets import usage_rows
 
-        entry = make_entry(scoped=[("Fable", 100.0), ("Opus", 12.0)])
+        entry = make_entry(scoped=[("Opus", 12.0), ("Fable", 100.0)])
         rows = usage_rows(entry.last_good, time.time())
         labels = [label for label, *_ in rows]
-        assert labels == ["5h", "7d", "Fable", "Opus"]
+        # Fable leads whatever order the API lists the models in; 7d is last
+        assert labels == ["Fable", "Opus", "7d"]
         fable = next(row for row in rows if row[0] == "Fable")
         assert "(!)" in fable[2]
         # the marker stays terminal in the clock-extended variant too
@@ -526,10 +547,11 @@ class TestUsageRows:
     def test_suffix_full_extends_countdown_with_clock(self):
         from claude_swap.tui.widgets import usage_rows
 
-        entry = make_entry(pct5=47.0)
-        row5 = usage_rows(entry.last_good, time.time())[0]
-        assert row5[2].startswith("resets ")
-        assert row5[3].startswith(row5[2] + " · ")
+        entry = make_entry(fable=47.0)
+        fable = usage_rows(entry.last_good, time.time())[0]
+        assert fable[0] == "Fable"
+        assert fable[2].startswith("resets ")
+        assert fable[3].startswith(fable[2] + " · ")
 
     def test_spend_clock_sits_with_reset_not_after_amounts(self):
         from claude_swap.tui.widgets import usage_rows
@@ -564,14 +586,6 @@ class TestUsageRows:
         assert "(ahead of pace)" in row[2]
         assert "(ahead of pace)" in row[3]
 
-    def test_five_hour_never_shows_pace_marker(self):
-        from claude_swap.tui.widgets import usage_rows
-
-        now = time.time()
-        last_good = {"five_hour": {"pct": 90.0, "resets_at": _iso_in(3600 * 4)}}
-        row = usage_rows(last_good, now, now)[0]
-        assert "pace" not in row[2]
-
     def test_scoped_ahead_of_pace_marker(self):
         from claude_swap.tui.widgets import usage_rows
 
@@ -599,18 +613,19 @@ class TestUsageRows:
 
     def test_card_shows_clock_only_where_it_fits(self):
         # Per-row degradation: the wide card shows every clock, a mid width
-        # keeps 5h/7d clocks while the longer spend row falls back to its
+        # keeps Fable/7d clocks while the longer spend row falls back to its
         # countdown, and a narrow card is exactly the old countdown-only look.
         from claude_swap.tui.widgets import account_card_text
 
         entry = make_entry(
+            fable=30.0,
             spend={
                 "used": 12.5,
                 "limit": 50.0,
                 "pct": 25.0,
                 "currency": "USD",
                 "resets_at": _iso_in(7200),
-            }
+            },
         )
         acc = make_account(1, active=True, entry=entry)
 
@@ -641,7 +656,7 @@ class TestMiniAccountText:
         acc = make_account(1, entry=entry)
         assert "(ahead)" in mini_account_text(acc, now).plain
 
-    def test_five_hour_never_shows_pace_marker(self):
+    def test_the_removed_five_hour_limit_is_not_shown(self):
         from claude_swap.tui.widgets import mini_account_text
 
         now = time.time()
@@ -650,8 +665,24 @@ class TestMiniAccountText:
             fetched_at=now,
             age_s=0.0,
         )
-        acc = make_account(1, entry=entry)
-        assert "pace" not in mini_account_text(acc, now).plain
+        line = mini_account_text(make_account(1, entry=entry), now).plain
+        assert "5h" not in line and "90%" not in line
+        assert line.endswith("usage unknown")
+
+    def test_fable_leads_with_its_countdown_and_a_maxed_marker(self):
+        from claude_swap.tui.widgets import mini_account_text
+
+        now = time.time()
+        line = mini_account_text(
+            make_account(1, entry=make_entry(fable=92.0, pct7=63.0)), now
+        ).plain
+        assert "Fable 92% (" in line and "7d 63% (" in line
+        assert line.index("Fable 92%") < line.index("7d 63%")
+        assert "5h" not in line and "(!)" not in line
+        maxed = mini_account_text(
+            make_account(1, entry=make_entry(fable=100.0, pct7=63.0)), now
+        ).plain
+        assert "Fable 100% (" in maxed and "(!)" in maxed
 
     def test_no_pace_marker_without_fetched_at(self):
         from claude_swap.tui.widgets import mini_account_text
@@ -712,9 +743,7 @@ class TestDashboard:
         fake = FakeSwitcher(
             [
                 make_account(1, active=True, entry=make_entry(47.0, 63.0)),
-                make_account(
-                    2, entry=make_entry(92.0, 71.0, scoped=[("Fable", 54.0)])
-                ),
+                make_account(2, entry=make_entry(92.0, 71.0, fable=54.0)),
             ],
             tmp_path,
         )
@@ -725,12 +754,14 @@ class TestDashboard:
 
             panel = app.screen.query_one(AccountsPanel).render().plain
             assert "user1@example.com" in panel and panel.count("● active") == 1
-            # the inactive account is a full card too: bars, a reset time on
-            # every row, and its per-model row — not a one-line summary
+            # the inactive account is a full card too: bars and a reset time
+            # on both rows, Fable first — not a one-line summary. The old
+            # reading's 5-hour 92% is not a row any more.
             other = panel.split("user2@example.com", 1)[1]
-            assert "━" in other and "92%" in other and "71%" in other
-            assert other.count("resets") == 3
-            assert "Fable" in other and "54%" in other
+            assert "━" in other and "54%" in other and "71%" in other
+            assert other.count("resets") == 2
+            assert other.index("Fable") < other.index("7d")
+            assert "5h" not in panel and "92%" not in panel
 
     async def test_panel_minis_when_inactive_cards_is_mini(self, tmp_path):
         (tmp_path / "settings.json").write_text(
@@ -739,7 +770,7 @@ class TestDashboard:
         fake = FakeSwitcher(
             [
                 make_account(1, active=True, entry=make_entry(47.0, 63.0)),
-                make_account(2, entry=make_entry(92.0, 71.0)),
+                make_account(2, entry=make_entry(None, 71.0, fable=92.0)),
             ],
             tmp_path,
         )
@@ -751,7 +782,7 @@ class TestDashboard:
             panel = app.screen.query_one(AccountsPanel).render().plain
             assert "user1@example.com" in panel and "● active" in panel
             assert "resets" in panel  # the active card is still the full one
-            assert "user2@example.com" in panel and "92%" in panel
+            assert "user2@example.com" in panel and "Fable 92%" in panel
             # the mini line has no bars — bar glyphs only in the active card
             mini_part = panel.split("user2@example.com", 1)[1]
             assert "━" not in mini_part
@@ -783,7 +814,7 @@ class TestDashboard:
                 make_account(
                     1,
                     active=True,
-                    entry=make_entry(pct5=47.0, pct7=None, scoped=[("Fable", 62.0)]),
+                    entry=make_entry(pct5=47.0, pct7=None, fable=62.0),
                 )
             ],
             tmp_path,
@@ -794,7 +825,7 @@ class TestDashboard:
             from claude_swap.tui.widgets import AccountsPanel
 
             panel = app.screen.query_one(AccountsPanel).render().plain
-            assert "5h" in panel
+            assert "5h" not in panel and "47%" not in panel  # the removed limit
             assert "7d" not in panel  # annual plan: no invented row
             assert "usage unknown" not in panel
             assert "Fable" in panel and "62%" in panel
@@ -806,7 +837,7 @@ class TestDashboard:
         fake = FakeSwitcher(
             [
                 make_account(1, active=True),
-                make_account(2, entry=make_entry(pct5=92.0, pct7=None)),
+                make_account(2, entry=make_entry(pct7=None, fable=92.0)),
             ],
             tmp_path,
         )
@@ -817,8 +848,8 @@ class TestDashboard:
 
             panel = app.screen.query_one(AccountsPanel).render().plain
             mini_part = panel.split("user2@example.com", 1)[1]
-            assert "5h 92%" in mini_part
-            assert "7d" not in mini_part
+            assert "Fable 92%" in mini_part
+            assert "7d" not in mini_part and "5h" not in mini_part
 
     async def test_menu_is_default_navigation_and_nests(self, tmp_path):
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
@@ -1726,12 +1757,12 @@ class TestAccountRulesUI:
         meta = "p3 · hard 50%   ⛔ over hard limit   · 5m ago"
 
         wide = account_card_text(acc, 140, threshold=99.0, now=time.time()).plain.split("\n")
-        assert wide[0].endswith(meta) and "5h" in wide[1]
+        assert wide[0].endswith(meta) and "Fable" in wide[1]
 
         lines = account_card_text(acc, 100, threshold=99.0, now=time.time()).plain.split("\n")
         assert lines[0] == " 3  jawad.alsahlani@teli.ai  [jawad.alsahlani@teli.ai's Organization]"
         assert lines[1].endswith(meta) and len(lines[1]) == 100 - 1  # right-aligned to the width
-        assert lines[1].startswith("    ") and lines[2].lstrip().startswith("5h")
+        assert lines[1].startswith("    ") and lines[2].lstrip().startswith("Fable")
         assert all(len(line) <= 100 for line in lines)
 
     def test_card_header_without_meta_is_one_line(self):
@@ -1739,7 +1770,7 @@ class TestAccountRulesUI:
 
         acc = make_account(1, active=True, entry=make_entry(10.0, 20.0))
         lines = account_card_text(acc, 60, threshold=99.0, now=time.time()).plain.split("\n")
-        assert lines[0].endswith("● active") and lines[1].lstrip().startswith("5h")
+        assert lines[0].endswith("● active") and lines[1].lstrip().startswith("7d")
 
     async def test_card_shows_rule_chips_hard_tick_and_over_limit_marker(self, tmp_path):
         from claude_swap.rules import AccountRule
@@ -1752,7 +1783,7 @@ class TestAccountRulesUI:
                     rule=AccountRule(swap_limit=80.0, hard_limit=50.0, priority=2),
                 ),
                 dataclasses.replace(
-                    make_account(3, entry=make_entry(55.0, 10.0)),
+                    make_account(3, entry=make_entry(None, 55.0)),
                     rule=AccountRule(hard_limit=50.0, priority=2),
                 ),
             ],
@@ -1770,7 +1801,8 @@ class TestAccountRulesUI:
             assert "p2" not in card1 and "hard" not in card1  # default rule: no chips
             card2 = plain.split("user2@example.com", 1)[1].split("user3@example.com", 1)[0]
             assert "p2 · swap 80% · hard 50%" in card2
-            assert "over hard limit" not in card2  # 30% < 50%
+            # 7d 10% < 50%; the old reading's 5-hour 30% plays no part
+            assert "over hard limit" not in card2
             card3 = plain.split("user3@example.com", 1)[1]
             assert "p2 · hard 50%" in card3
             assert "⛔ over hard limit" in card3  # 55% >= 50%
@@ -1780,6 +1812,29 @@ class TestAccountRulesUI:
             styles = {i: str(span.style) for span in cells.spans for i in range(span.start, span.end)}
             assert styles[10] == Palette.DARK.sev_crit  # 50% of 20 cells
             assert styles[16] == Palette.DARK.sev_warn  # 80% of 20 cells
+
+    def test_over_hard_limit_counts_fable_when_auto_switch_watches_it(self):
+        """The marker follows the windows the engine holds the limit against:
+        the 7-day one always, a model's only when auto-switch is set to
+        watch it — and never the removed 5-hour one."""
+        from claude_swap.rules import AccountRule
+        from claude_swap.tui.widgets import account_card_text, mini_account_text
+
+        now = time.time()
+        rule = AccountRule(hard_limit=50.0)
+        fable_over = dataclasses.replace(
+            make_account(2, entry=make_entry(None, 10.0, fable=55.0)), rule=rule
+        )
+        assert "over hard limit" not in account_card_text(fable_over, 120, now=now).plain
+        for models in (("Fable",), ("all",)):
+            card = account_card_text(fable_over, 120, now=now, models=models).plain
+            assert "⛔ over hard limit" in card
+            assert "⛔ hard limit" in mini_account_text(fable_over, now, models=models).plain
+        old_5h = dataclasses.replace(
+            make_account(3, entry=make_entry(55.0, 10.0, fable=10.0)), rule=rule
+        )
+        card = account_card_text(old_5h, 120, now=now, models=("all",)).plain
+        assert "over hard limit" not in card
 
     async def test_rules_menu_opens_editor_and_saves(self, tmp_path):
         fake = FakeSwitcher(
@@ -1918,8 +1973,8 @@ class TestAccountsPanelCap:
 
     @staticmethod
     def _five(tmp_path):
-        # a per-model row on every card: the 4-row card the cap is sized for
-        entry = make_entry(50.0, 60.0, scoped=[("Fable", 40.0)])
+        # header + Fable + 7d: the 3-row card the cap is sized for
+        entry = make_entry(50.0, 60.0, fable=40.0)
         return FakeSwitcher(
             [make_account(1, active=True, entry=entry)]
             + [make_account(n, entry=entry) for n in range(2, 6)],
@@ -1950,7 +2005,7 @@ class TestAccountsPanelCap:
             await settle(pilot)
             scroll = app.screen.query_one("#accounts-scroll")
             assert app.max_account_cards == 3
-            assert scroll.outer_size.height == accounts_panel_max_height(3) == 17
+            assert scroll.outer_size.height == accounts_panel_max_height(3) == 14
             # more content than fits: the container scrolls, the menu stays put
             assert scroll.max_scroll_y > 0
             menu_y = app.screen.query_one("#menu").region.y

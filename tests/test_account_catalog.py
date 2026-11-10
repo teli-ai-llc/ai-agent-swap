@@ -79,8 +79,10 @@ def test_compact_listing_shows_countdowns_and_the_best_pick(monkeypatch, capsys)
     reset = (datetime.now(timezone.utc) + timedelta(hours=30)).isoformat()
     data = payload()
     data["accounts"][2]["usage"] = {
-        "fiveHour": {"pct": 20, "countdown": "2h 13m"},
+        # An old reading's 5-hour window: that limit is gone, so not listed.
+        "fiveHour": {"pct": 33, "countdown": "2h 13m"},
         "sevenDay": {"pct": 60, "resetsAt": reset, "countdown": "1d 6h"},
+        "scoped": [{"name": "Fable", "pct": 20, "resetsAt": reset, "countdown": "1d 6h"}],
     }
     switcher = MagicMock()
     switcher.list_accounts.return_value = data
@@ -94,6 +96,9 @@ def test_compact_listing_shows_countdowns_and_the_best_pick(monkeypatch, capsys)
     monkeypatch.setattr(sys, "argv", ["cswap", "list", "--compact"])
     cli.main()
     out = capsys.readouterr().out
+    assert "Fable used" in out and "7d used" in out and "5h" not in out
     assert "60% · 1d 6h" in out
-    assert "20% · 2h 13m" in out
+    assert "20% · 1d 6h" in out
+    assert "33%" not in out and "2h 13m" not in out
+    assert out.index("Fable used") < out.index("7d used")
     assert "★ Best pick: user3@example.com — 40% left this week" in out

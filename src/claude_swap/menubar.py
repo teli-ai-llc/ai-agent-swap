@@ -28,7 +28,7 @@ from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
 
-from claude_swap import pace, recommend
+from claude_swap import oauth, pace, recommend
 from claude_swap.exceptions import ClaudeSwitchError, CredentialReadError
 from claude_swap.printer import warning
 from claude_swap.switcher import SENTINEL_NOTES
@@ -36,7 +36,10 @@ from claude_swap.switcher import SENTINEL_NOTES
 ICON = "⇄"
 REFRESH_CHOICES: tuple[int, ...] = (30, 60, 300)
 AUTO_THRESHOLD_CHOICES: tuple[int, ...] = (80, 90, 95, 98)
-TITLE_PCT_CHOICES: tuple[str, ...] = ("off", "5h", "7d", "both")
+# What the title's percentage tracks: the model's weekly limit ("fable"),
+# the account-wide 7-day one, or both. "5h" was the old session limit; a
+# saved "5h" loads as "fable" (MenuBarSettings.load).
+TITLE_PCT_CHOICES: tuple[str, ...] = ("off", "fable", "7d", "both")
 SWITCH_HISTORY_LIMIT = 10
 NOTIFICATION_BUNDLE_ID = "com.claude-swap.menubar"
 
@@ -96,7 +99,7 @@ class MenuBarSettings:
 
     show_account_name: bool = True
     title_pct: str = "both"  # one of TITLE_PCT_CHOICES
-    title_scoped: bool = False  # append per-model weekly limits (e.g. Fable) to the title
+    title_scoped: bool = False  # append the other per-model weekly limits, by name, to the title
     refresh_interval: int = 60
     auto_switch_enabled: bool = False
 
@@ -119,6 +122,9 @@ class MenuBarSettings:
         for f in fields(cls):
             if f.name in raw and isinstance(raw[f.name], type(getattr(defaults, f.name))):
                 kwargs[f.name] = raw[f.name]
+        if kwargs.get("title_pct") == "5h":
+            # The 5-hour limit is gone; its slot in the title is Fable's now.
+            kwargs["title_pct"] = "fable"
         return cls(**kwargs)
 
     def save(self, path: Path) -> None:
@@ -131,25 +137,25 @@ class MenuBarSettings:
 # ---- oauth.build_usage_result / stored in UsageEntry.last_good) --------------
 
 def tightest_pct(usage: dict | str | None) -> float | None:
-    """Highest 5h/7d utilization percentage, or None if unknown.
+    """Highest utilization percentage among the limits shown (each per-model
+    weekly one, e.g. Fable, and the 7-day one), or None if unknown.
 
     Surfaces the binding window's utilization for display. Spend is excluded —
     it isn't a rate-limit window.
     """
     if not isinstance(usage, dict):
         return None
-    pcts = [
-        window["pct"]
-        for window in (usage.get("five_hour"), usage.get("seven_day"))
-        if isinstance(window, dict) and isinstance(window.get("pct"), (int, float))
-    ]
+    pcts = [window["pct"] for _key, _label, window in oauth.display_windows(usage)]
     return max(pcts) if pcts else None
 
 
 def _window_pct(usage: dict | str | None, key: str) -> float | None:
-    """Utilization pct for a usage window (``five_hour``/``seven_day``), or None."""
+    """Utilization pct for a usage window, or None: ``seven_day``, or a
+    per-model weekly limit by name (``Fable``)."""
     if isinstance(usage, dict):
-        window = usage.get(key)
+        window = (
+            usage.get(key) if key == "seven_day" else oauth.scoped_window(usage, key)
+        )
         if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)):
             return float(window["pct"])
     return None
@@ -227,7 +233,7 @@ def usage_summary(
 
     ``fetched_at`` is the underlying measurement's fetch time (may be older
     than ``now`` when serving last-good data) — used only to flag a weekly
-    window that's meaningfully ahead of pace (issue #125), never the 5h one.
+    window that's meaningfully ahead of pace (issue #125).
     """
     if isinstance(usage, str):
         return usage
@@ -235,46 +241,32 @@ def usage_summary(
         return "usage unavailable"
     if now is None:
         now = time.time()
-    # A window whose reset passed is back at 0% (recommend.project_resets):
-    # the weekly ones roll to their next boundary, a 5-hour one restarts with
-    # the next message, so it just reads "just reset".
+    # A window whose reset passed is back at 0% (recommend.project_resets),
+    # rolled to its next weekly boundary.
     usage, _ = recommend.project_resets(usage, now)
     parts: list[str] = []
-    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
-        window = usage.get(key)
-        pace_result = None
-        if key == "seven_day":
-            # Pace against the rolled window, not the raw one: a stale window
-            # rolled to 0% has no current-cycle data to compare against, so
-            # its (correctly zeroed) pct naturally never reads as "ahead" —
-            # computing pace pre-roll would otherwise pair last cycle's high
-            # pct with this cycle's freshly-reset 0% display.
-            pace_result = pace.compute_pace(window, fetched_at=fetched_at)
-        if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)):
-            notes = []
-            countdown = _live_countdown(window, now)
-            if countdown:
-                notes.append(f"resets in {countdown}")
-            elif window.get("rolled"):
-                notes.append("just reset")
-            if key == "seven_day" and pace_result and pace_result.ahead:
-                notes.append("ahead of pace")
-            seg = f"{label} {window['pct']:.0f}%"
-            parts.append(f"{seg} ({', '.join(notes)})" if notes else seg)
-    # Per-model weekly limits (e.g. Fable), from the usage API's ``limits`` array.
-    for window in usage.get("scoped") or []:
-        pace_result = pace.compute_pace(window, fetched_at=fetched_at)  # against the rolled window, see above
-        if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)) and window.get("name"):
-            seg = f"{window['name']} {window['pct']:.0f}%"
-            if window["pct"] >= 100:
-                seg += " (!)"  # maxed model — the usual reason to switch
-            notes = []
-            countdown = _live_countdown(window, now)
-            if countdown:
-                notes.append(f"resets in {countdown}")
-            if window["pct"] < 100 and pace_result and pace_result.ahead:
-                notes.append("ahead of pace")
-            parts.append(f"{seg} ({', '.join(notes)})" if notes else seg)
+    # Per-model weekly limits (Fable first, from the usage API's ``limits``
+    # array), then the account-wide 7-day one (oauth.display_windows).
+    for key, label, window in oauth.display_windows(usage):
+        # Pace against the rolled window, not the raw one: a stale window
+        # rolled to 0% has no current-cycle data to compare against, so
+        # its (correctly zeroed) pct naturally never reads as "ahead" —
+        # computing pace pre-roll would otherwise pair last cycle's high
+        # pct with this cycle's freshly-reset 0% display.
+        pace_result = pace.compute_pace(window, fetched_at=fetched_at)
+        maxed = key == "scoped" and window["pct"] >= 100
+        seg = f"{label} {window['pct']:.0f}%"
+        if maxed:
+            seg += " (!)"  # maxed model — the usual reason to switch
+        notes = []
+        countdown = _live_countdown(window, now)
+        if countdown:
+            notes.append(f"resets in {countdown}")
+        elif key == "seven_day" and window.get("rolled"):
+            notes.append("just reset")
+        if not maxed and pace_result and pace_result.ahead:
+            notes.append("ahead of pace")
+        parts.append(f"{seg} ({', '.join(notes)})" if notes else seg)
     spend = usage.get("spend")
     if isinstance(spend, dict) and isinstance(spend.get("pct"), (int, float)):
         parts.append(f"$ {spend['pct']:.0f}%")
@@ -331,16 +323,14 @@ def format_title(
     segments: list[str] = []
     if settings.show_account_name:
         segments.append(alias if alias else _local_part(active_email))
-    if settings.title_pct in ("5h", "both"):
-        five = active_usage.get("five_hour") if isinstance(active_usage, dict) else None
-        projected, _ = recommend.project_resets({"five_hour": five}, now)
-        five = projected.get("five_hour") if isinstance(projected, dict) else None
-        p = five["pct"] if isinstance(five, dict) and isinstance(five.get("pct"), (int, float)) else None
+    fable_shown = False
+    if settings.title_pct in ("fable", "both"):
+        # The model's weekly limit leads: it is the one that runs out first.
+        fable = _rolled_weekly_window(oauth.scoped_window(active_usage), now)
+        p = fable["pct"] if isinstance(fable, dict) and isinstance(fable.get("pct"), (int, float)) else None
         if p is not None:
-            # The session window's countdown rides along: how long until
-            # this percentage starts over.
-            countdown = _live_countdown(five, now)
-            segments.append(f"{p:.0f}% ({countdown})" if countdown else f"{p:.0f}%")
+            segments.append(f"{p:.0f}%")
+            fable_shown = True
     if settings.title_pct in ("7d", "both"):
         seven = active_usage.get("seven_day") if isinstance(active_usage, dict) else None
         seven = _rolled_weekly_window(seven, now)  # reflect a passed weekly reset
@@ -348,11 +338,14 @@ def format_title(
         if p is not None:
             segments.append(f"{p:.0f}%")
     if settings.title_scoped and isinstance(active_usage, dict):
-        # Per-model weekly limits (e.g. Fable), same shape/roll-forward as the
-        # dropdown rows; named so multiple scoped models stay distinguishable.
+        # Per-model weekly limits, same shape/roll-forward as the dropdown
+        # rows; named so multiple scoped models stay distinguishable. Fable
+        # is left out when the title percentage already shows it.
         for window in active_usage.get("scoped") or []:
             window = _rolled_weekly_window(window, now)
             if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)) and window.get("name"):
+                if fable_shown and window["name"].lower() == oauth.PRIMARY_MODEL.lower():
+                    continue
                 segments.append(f"{window['name']} {window['pct']:.0f}%")
     if not segments:
         return ICON
@@ -360,7 +353,7 @@ def format_title(
 
 
 def format_usage_log(email: str, usage: dict | str | None) -> str | None:
-    """A log line of an account's session (5h) and weekly (7d) limits.
+    """A log line of an account's Fable and weekly (7d) limits.
 
     Uses each window's absolute reset ``clock`` rather than a live countdown,
     since log lines are already timestamped. Returns ``None`` when no numeric
@@ -368,11 +361,12 @@ def format_usage_log(email: str, usage: dict | str | None) -> str | None:
     logging nothing.
     """
     parts: list[str] = []
-    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+    for key, label in ((oauth.PRIMARY_MODEL, oauth.PRIMARY_MODEL), ("seven_day", "7d")):
         pct = _window_pct(usage, key)
         if pct is None:
             continue
-        window = usage.get(key)  # a dict — _window_pct found a numeric pct in it
+        # a dict — _window_pct found a numeric pct in it
+        window = usage.get(key) if key == "seven_day" else oauth.scoped_window(usage, key)
         clock = window.get("clock") if isinstance(window, dict) else None
         seg = f"{label} {pct:.0f}%"
         if clock:
@@ -384,12 +378,12 @@ def format_usage_log(email: str, usage: dict | str | None) -> str | None:
 
 
 def _usage_log_key(usage: dict | str | None) -> tuple[float | None, float | None]:
-    """De-dupe key for usage logging: the (5h, 7d) percentages only.
+    """De-dupe key for usage logging: the (Fable, 7d) percentages only.
 
     Reset clocks change every refresh; keying on the percentages means an idle
     account isn't re-logged every cycle.
     """
-    return (_window_pct(usage, "five_hour"), _window_pct(usage, "seven_day"))
+    return (_window_pct(usage, oauth.PRIMARY_MODEL), _window_pct(usage, "seven_day"))
 
 
 _SWITCH_LOG_RE = re.compile(r"Switched from account (\d+) to (\d+)")
@@ -618,7 +612,7 @@ def run(switcher) -> int:
             self._refreshing = False
             self._config_path = switcher._get_claude_config_path()
             self._config_mtime = 0.0
-            self._last_usage_log: dict = {}  # account num -> last-logged (5h, 7d) key
+            self._last_usage_log: dict = {}  # account num -> last-logged (Fable, 7d) key
             # Auto-switch engine (the same one `cswap auto` runs), hosted in a
             # background thread while enabled.
             self._engine = None
@@ -670,7 +664,7 @@ def run(switcher) -> int:
             """Log each account's session/weekly limits when they change.
 
             Runs on every refresh (background thread; the logger is thread-safe)
-            but de-dupes per account on the (5h, 7d) percentages so an idle
+            but de-dupes per account on the (Fable, 7d) percentages so an idle
             machine doesn't churn the rotating log with identical lines.
             """
             for num, email, _is_active, _display, last_good, _alias, _disabled, _fetched_at in snap["accounts"]:
@@ -907,8 +901,8 @@ def run(switcher) -> int:
             menu.add(name_item)
 
             title_pct = rumps.MenuItem("Title percentage")
-            tp_labels = {"off": "None", "5h": "Session (5h)",
-                         "7d": "Weekly (7d)", "both": "Both (5h · 7d)"}
+            tp_labels = {"off": "None", "fable": "Fable (weekly)",
+                         "7d": "Weekly (7d)", "both": "Both (Fable · 7d)"}
             for mode in TITLE_PCT_CHOICES:
                 ch = rumps.MenuItem(tp_labels[mode], callback=self._make_title_pct(mode))
                 ch.state = 1 if self.settings.title_pct == mode else 0
@@ -916,7 +910,7 @@ def run(switcher) -> int:
             menu.add(title_pct)
 
             scoped_item = rumps.MenuItem(
-                "Show model limits in title", callback=self.on_toggle_scoped
+                "Show other model limits in title", callback=self.on_toggle_scoped
             )
             scoped_item.state = 1 if self.settings.title_scoped else 0
             menu.add(scoped_item)

@@ -126,6 +126,45 @@ class TestAccountHeadroom:
         assert oauth.account_headroom(usage, ["ALL"]) == 3.0
 
 
+class TestDisplayWindows:
+    """What every display lists: the model limits (Fable first), then 7d —
+    never the removed 5-hour limit."""
+
+    def test_fable_first_then_other_models_then_seven_day(self):
+        usage = {
+            "five_hour": {"pct": 90.0},
+            "seven_day": {"pct": 8.0},
+            "scoped": [{"name": "Opus", "pct": 3.0}, {"name": "fable", "pct": 15.0}],
+            "spend": {"pct": 30.0},
+        }
+        rows = oauth.display_windows(usage)
+        assert [(key, label) for key, label, _w in rows] == [
+            ("scoped", "fable"), ("scoped", "Opus"), ("seven_day", "7d"),
+        ]
+        assert [w["pct"] for _k, _l, w in rows] == [15.0, 3.0, 8.0]
+
+    def test_only_windows_the_account_reports(self):
+        assert oauth.display_windows({"seven_day": {"pct": 8.0}}) == [
+            ("seven_day", "7d", {"pct": 8.0})
+        ]
+        assert oauth.display_windows({"five_hour": {"pct": 90.0}}) == []
+        assert oauth.display_windows(None) == []
+        assert oauth.display_windows("no credentials") == []
+        # malformed entries are skipped, not raised on
+        assert oauth.display_windows(
+            {"scoped": [{"name": "Fable"}, "x", {"pct": 1.0}], "seven_day": {"pct": None}}
+        ) == []
+
+    def test_scoped_window_finds_a_model_by_name(self):
+        usage = {"scoped": [{"name": "Opus", "pct": 3.0}, {"name": "Fable", "pct": 15.0}]}
+        assert oauth.scoped_window(usage) == {"name": "Fable", "pct": 15.0}
+        assert oauth.scoped_window(usage, "opus") == {"name": "Opus", "pct": 3.0}
+        assert oauth.scoped_window(usage, "Haiku") is None
+        assert oauth.scoped_window({"seven_day": {"pct": 8.0}}) is None
+        assert oauth.scoped_window(None) is None
+        assert oauth.scoped_window("rate limited") is None
+
+
 class TestRelevantWindows:
     """Test relevant_windows — the canonical window source."""
 
