@@ -33,7 +33,8 @@ _logger = logging.getLogger("claude-swap")
 class AutoSwitchSettings:
     """Policy knobs for the auto-switch engine (``cswap auto``).
 
-    ``threshold`` is binding-window utilization (max of the 5h/7d percentages):
+    ``threshold`` is binding-window utilization (the 7-day percentage, or the
+    highest of it and each configured model's weekly one, see ``model``):
     at or above it the engine looks for a better account. 90 rather than 95
     leaves margin for the macOS ~30s Keychain pickup tail and for heavy
     subagent turns burning past the mark before a swap lands. A proactive
@@ -47,14 +48,14 @@ class AutoSwitchSettings:
     interval_seconds: float = 60.0
     cooldown_seconds: float = 300.0
     hysteresis_pct: float = 10.0
-    strategy: str = "best"  # "best" (most headroom) or "consume-first" (soonest weekly reset)
+    strategy: str = "best"  # "best" (most headroom), "consume-first" (soonest weekly reset) or "smart" (most perishable quota)
     include_api_key_accounts: bool = False
     unhealthy_ticks: int = 3
     # Comma-separated model display name(s) (e.g. "Fable" or "Fable,Opus"),
     # or "all" for every scoped window an account reports. Each named model's
     # per-model weekly limit is folded into the binding window, so the engine
     # switches off an account whose model quota is exhausted even while its
-    # 5h/7d windows still have headroom. None = account-wide 5h/7d only
+    # 7-day window still has headroom. None = the account-wide 7-day window only
     # (default).
     model: str | None = None
     # Consecutive server-confirmed invalid_grant answers before a slot's
@@ -146,7 +147,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     for spec in (
         SettingSpec(
             "autoswitch", "threshold", "threshold", "float", 50.0, 99.9,
-            help="Switch when the binding 5h/7d window reaches this pct",
+            help="Switch when the binding weekly window (7d, or a configured model's) reaches this pct",
         ),
         SettingSpec(
             "autoswitch", "intervalSeconds", "interval_seconds", "float", 15.0, 3600.0,
@@ -162,7 +163,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         ),
         SettingSpec(
             "autoswitch", "strategy", "strategy", "choice",
-            choices=("best", "consume-first"),
+            choices=("best", "consume-first", "smart"),
             help="How auto-switch picks the target account",
         ),
         SettingSpec(

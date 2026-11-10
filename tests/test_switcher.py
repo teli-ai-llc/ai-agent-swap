@@ -677,7 +677,7 @@ class TestStatusCache:
 
         UsageStore(switcher.backup_dir / "cache").record(
             {"1": FetchRecord(usage={
-                "five_hour": {"pct": 25, "clock": "Jan 1 03:00", "countdown": "1h"},
+                "scoped": [{"name": "Fable", "pct": 25, "clock": "Jan 1 03:00", "countdown": "1h"}],
                 "seven_day": {"pct": 60, "clock": "Jan 2 03:00", "countdown": "2d"},
             })},
             {"1": ("test@example.com", "")},
@@ -705,7 +705,7 @@ class TestStatusCache:
         switcher._write_json(switcher.sequence_file, sample_sequence_data)
 
         usage_result = {
-            "five_hour": {"pct": 10, "clock": "Jan 1 03:00", "countdown": "0m"},
+            "scoped": [{"name": "Fable", "pct": 10, "clock": "Jan 1 03:00", "countdown": "0m"}],
             "seven_day": {"pct": 50, "clock": "Jan 2 03:00", "countdown": "0m"},
         }
 
@@ -1316,8 +1316,14 @@ class TestListAccountsUsage:
         backup_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-backup"}})
 
         usage_response = {
-            "five_hour": {"utilization": 10.0, "resets_at": "2026-01-01T00:00:00Z"},
-            "seven_day": {"utilization": 50.0, "resets_at": "2026-01-02T00:00:00Z"},
+            # Still sent for some accounts' old readings: never listed.
+            "five_hour": {"utilization": 33.0, "resets_at": "2099-01-01T00:00:00Z"},
+            "seven_day": {"utilization": 50.0, "resets_at": "2099-01-02T00:00:00Z"},
+            "limits": [{
+                "scope": {"model": {"display_name": "Fable"}},
+                "percent": 10.0,
+                "resets_at": "2099-01-02T00:00:00Z",
+            }],
         }
         mock_response = MagicMock()
         mock_response.read.return_value = json.dumps(usage_response).encode()
@@ -1336,10 +1342,13 @@ class TestListAccountsUsage:
         output = capsys.readouterr().out
         assert "test@example.com [personal] (active)" in output
         assert "account2@example.com" in output
-        assert "├ 5h:" in output
+        # The Fable limit leads, then the 7-day one; the 5-hour limit is gone.
+        assert "├ Fable:" in output
         assert "└ 7d:" in output
+        assert "5h:" not in output
         assert "10%" in output
         assert "50%" in output
+        assert "33%" not in output
 
     def test_list_shows_alias_before_email(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
@@ -1370,14 +1379,18 @@ class TestListAccountsUsage:
     def test_list_shows_usage_null_reset(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
     ):
-        """When five_hour.resets_at is null and seven_day is at 100%, display both correctly."""
+        """A Fable limit with a null resets_at and seven_day at 100%: both display correctly."""
         sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
         active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
         backup_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-backup"}})
 
         usage_response = {
-            "five_hour": {"utilization": 0.0, "resets_at": None},
-            "seven_day": {"utilization": 100.0, "resets_at": "2026-04-03T02:59:59Z"},
+            "seven_day": {"utilization": 100.0, "resets_at": "2099-04-03T02:59:59Z"},
+            "limits": [{
+                "scope": {"model": {"display_name": "Fable"}},
+                "percent": 0.0,
+                "resets_at": None,
+            }],
         }
         mock_response = MagicMock()
         mock_response.read.return_value = json.dumps(usage_response).encode()
@@ -1394,8 +1407,8 @@ class TestListAccountsUsage:
             switcher.list_accounts()
 
         output = capsys.readouterr().out
-        assert "5h:   0%" in output
-        assert "7d: 100%" in output
+        assert "Fable:   0%" in output
+        assert "7d:    100%" in output
         assert "usage unavailable" not in output
 
     def test_list_no_credentials(
@@ -1611,11 +1624,11 @@ class TestListAccountsUsage:
         UsageStore(switcher.backup_dir / "cache").record(
             {
                 "1": FetchRecord(usage={
-                    "five_hour": {"pct": 25, "clock": "Jan 1 03:00", "countdown": "1h"},
+                    "scoped": [{"name": "Fable", "pct": 25, "clock": "Jan 1 03:00", "countdown": "1h"}],
                     "seven_day": {"pct": 60, "clock": "Jan 2 03:00", "countdown": "2d"},
                 }),
                 "2": FetchRecord(usage={
-                    "five_hour": {"pct": 80, "clock": "Jan 1 04:00", "countdown": "30m"},
+                    "scoped": [{"name": "Fable", "pct": 80, "clock": "Jan 1 04:00", "countdown": "30m"}],
                     "seven_day": {"pct": 90, "clock": "Jan 3 03:00", "countdown": "3d"},
                 }),
             },
@@ -1654,12 +1667,12 @@ class TestListAccountsUsage:
             switcher.backup_dir / "cache", clock=lambda: time_mod.time() - 400
         )
         backdated.record(
-            {"1": FetchRecord(usage={"five_hour": {"pct": 25}})},
+            {"1": FetchRecord(usage={"seven_day": {"pct": 25}})},
             {"1": ("test@example.com", "")},
         )
 
         usage_result = {
-            "five_hour": {"pct": 10, "clock": "Jan 1 03:00", "countdown": "0m"},
+            "scoped": [{"name": "Fable", "pct": 10, "clock": "Jan 1 03:00", "countdown": "0m"}],
             "seven_day": {"pct": 50, "clock": "Jan 2 03:00", "countdown": "0m"},
         }
 
@@ -1690,7 +1703,7 @@ class TestListAccountsUsage:
         switcher._write_json(switcher.sequence_file, sample_sequence_data)
 
         usage_result = {
-            "five_hour": {"pct": 10, "clock": "Jan 1 03:00", "countdown": "0m"},
+            "scoped": [{"name": "Fable", "pct": 10, "clock": "Jan 1 03:00", "countdown": "0m"}],
             "seven_day": {"pct": 50, "clock": "Jan 2 03:00", "countdown": "0m"},
         }
         with patch.object(switcher, "_read_active_credentials",
@@ -1728,14 +1741,14 @@ class TestListAccountsUsage:
             switcher.backup_dir / "cache", clock=lambda: time_mod.time() - 400
         )
         backdated.record(
-            {"1": FetchRecord(usage={"five_hour": {"pct": 25}})}, ident1
+            {"1": FetchRecord(usage={"seven_day": {"pct": 25}})}, ident1
         )
         switcher._usage_store.set_poll_plan(
             {"1": (time_mod.time() + 600.0, 600.0)}, ident1
         )
 
         usage_result = {
-            "five_hour": {"pct": 10, "clock": "Jan 1 03:00", "countdown": "0m"},
+            "scoped": [{"name": "Fable", "pct": 10, "clock": "Jan 1 03:00", "countdown": "0m"}],
             "seven_day": {"pct": 50, "clock": "Jan 2 03:00", "countdown": "0m"},
         }
         with patch.object(switcher, "_read_active_credentials",
@@ -1881,7 +1894,7 @@ class TestListAccountsUsage:
         switcher._write_json(switcher.sequence_file, sample_sequence_data)
 
         usage_result = {
-            "five_hour": {"pct": 10, "clock": "Jan 1 03:00", "countdown": "0m"},
+            "scoped": [{"name": "Fable", "pct": 10, "clock": "Jan 1 03:00", "countdown": "0m"}],
             "seven_day": {"pct": 50, "clock": "Jan 2 03:00", "countdown": "0m"},
         }
 
@@ -1916,7 +1929,7 @@ class TestUsageFetchStamps:
         assert switcher.usage_fetch_stamps() == {"1": None, "2": None}
 
         UsageStore(switcher.backup_dir / "cache").record(
-            {"1": FetchRecord(usage={"five_hour": {"pct": 25}})},
+            {"1": FetchRecord(usage={"seven_day": {"pct": 25}})},
             {"1": ("account1@example.com", "")},
         )
         stamps = switcher.usage_fetch_stamps()
@@ -5735,6 +5748,27 @@ class TestUsageAwareSwitch:
 
         assert s._get_sequence_data()["activeAccountNumber"] == 3
 
+    def test_best_follows_the_smart_strategy_when_configured(self, temp_home: Path):
+        """With autoswitch.strategy=smart, the manual best pick is the quota
+        that expires first, not the most headroom."""
+        from datetime import datetime, timedelta, timezone
+
+        s = self._setup(temp_home)
+        for n, e in ((1, "a@example.com"), (2, "b@example.com"), (3, "c@example.com")):
+            self._seed(s, n, e)
+        self._make_live(temp_home, "a@example.com", 1)
+
+        def week(pct: float, hours: float) -> dict:
+            reset = datetime.now(timezone.utc) + timedelta(hours=hours)
+            return {"five_hour": {"pct": 0.0}, "seven_day": {"pct": pct, "resets_at": reset.isoformat()}}
+
+        usage = {"1": week(50, 100), "2": week(60, 8), "3": week(0, 160)}
+        with patch.object(s, "_usage_by_account", return_value=usage), \
+             patch.object(s, "list_accounts"), \
+             patch.object(s, "routing_strategy", return_value="smart"):
+            s.switch(strategy="best")
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
+
     def test_best_stays_when_current_is_already_best(self, temp_home: Path, capsys):
         """Regression: strategy "best" must NOT move you onto a worse account when you
         already hold the most headroom (real-world bug: 89% current vs 100% other)."""
@@ -5766,7 +5800,7 @@ class TestUsageAwareSwitch:
             s.switch(strategy="best")
 
         out = capsys.readouterr().out
-        assert "All accounts are at their 5h/7d limit" in out
+        assert "All accounts are at their 7d limit" in out
         assert "staying on Account-1" in out
         assert s._get_sequence_data()["activeAccountNumber"] == 1  # unchanged
 
@@ -5867,7 +5901,7 @@ class TestUsageAwareSwitch:
             s.switch(strategy="next-available")
 
         out = capsys.readouterr().out
-        assert "Skipping Account-2 (at 5h/7d limit)" in out
+        assert "Skipping Account-2 (at 7d limit)" in out
         assert s._get_sequence_data()["activeAccountNumber"] == 3
 
     @staticmethod
@@ -6623,16 +6657,16 @@ class TestFormatUsageLines:
 
     def test_scoped_lines_render_per_model_with_at_limit_marker(self):
         usage = {
-            "five_hour": {"pct": 7.0, "clock": "20:39", "countdown": "1h 30m"},
             "seven_day": {"pct": 72.0, "clock": "21:59", "countdown": "3h"},
             "scoped": [
                 {"name": "Fable", "pct": 100.0, "clock": "21:59", "countdown": "3h"},
             ],
         }
         lines = _format_usage_lines(usage)
-        assert lines[0].startswith("5h:")
+        # The model's limit leads; the account-wide 7-day one follows.
+        assert len(lines) == 2
         assert lines[1].startswith("7d:")
-        fable = lines[2]
+        fable = lines[0]
         assert fable.startswith("Fable:")
         assert "100%" in fable
         assert fable.rstrip().endswith("(!)")  # at/over limit marker
@@ -6713,14 +6747,31 @@ class TestFormatUsageLines:
         assert f"resets {expected_clock}" in line
         assert "stale-clock" not in line
 
-    def test_no_scoped_key_renders_only_standard_windows(self):
-        usage = {"five_hour": {"pct": 7.0}, "seven_day": {"pct": 72.0}}
+    def test_no_scoped_key_renders_only_the_seven_day_window(self):
+        usage = {"seven_day": {"pct": 72.0}}
         lines = _format_usage_lines(usage)
-        assert all(not line.startswith("Fable:") for line in lines)
+        assert lines == ["7d:  72%"]
+
+    def test_the_removed_five_hour_limit_is_never_listed(self):
+        # An old cached reading can still carry five_hour; it is not a limit
+        # any more, so it gets no line.
+        usage = {
+            "five_hour": {"pct": 7.0, "clock": "20:39", "countdown": "1h 30m"},
+            "seven_day": {"pct": 72.0},
+        }
+        assert _format_usage_lines(usage) == ["7d:  72%"]
+        assert _format_usage_lines({"five_hour": {"pct": 7.0}}) == []
+
+    def test_fable_leads_other_models_and_the_seven_day_window(self):
+        usage = {
+            "seven_day": {"pct": 72.0},
+            "scoped": [{"name": "Opus", "pct": 5.0}, {"name": "Fable", "pct": 40.0}],
+        }
+        lines = _format_usage_lines(usage)
+        assert [line.split(":")[0] for line in lines] == ["Fable", "Opus", "7d"]
 
     def test_scoped_labels_align_columns_with_standard_windows(self):
         usage = {
-            "five_hour": {"pct": 0.0},
             "seven_day": {"pct": 62.0, "clock": "Jul 5 08:59", "countdown": "1d 19h"},
             "scoped": [
                 {"name": "Fable", "pct": 100.0, "clock": "Jul 5 08:59", "countdown": "1d 19h"},
@@ -6728,42 +6779,45 @@ class TestFormatUsageLines:
         }
         lines = _format_usage_lines(usage)
         # Labels are padded to the widest ("Fable:"), so the % column lines up.
-        assert lines[0] == "5h:      0%"
+        assert lines[0].startswith("Fable: 100%   resets Jul 5 08:59")
         assert lines[1].startswith("7d:     62%   resets Jul 5 08:59")
-        assert lines[2].startswith("Fable: 100%   resets Jul 5 08:59")
         assert len({line.index("%") for line in lines}) == 1
 
-    def test_standard_windows_alone_keep_legacy_layout(self):
-        usage = {"five_hour": {"pct": 7.0, "clock": "20:39", "countdown": "1h 30m"}}
+    def test_seven_day_window_alone_keeps_legacy_layout(self):
+        usage = {"seven_day": {"pct": 7.0, "clock": "20:39", "countdown": "1h 30m"}}
         lines = _format_usage_lines(usage)
-        assert lines == ["5h:   7%   resets 20:39         in 1h 30m"]
+        assert lines == ["7d:   7%   resets 20:39         in 1h 30m"]
 
     def test_seven_day_ahead_of_pace_marker(self):
         # 1 day elapsed of the week (resets_at 6 days out), 50% used -> far
         # ahead of the ~14% expected at that point (issue #125).
         from datetime import datetime, timedelta, timezone
 
-        now = 1_700_000_000.0
-        resets_at = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(days=6)
+        now = time.time()  # the reset must still be ahead, or it reads as just reset
+        # 5.5 days out = 1.5 days elapsed: clear of the 24h post-reset grace
+        resets_at = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(days=5.5)
         usage = {"seven_day": {"pct": 50.0, "resets_at": resets_at.isoformat()}}
         line = _format_usage_lines(usage, now)[0]
         assert "(ahead of pace)" in line
 
-    def test_five_hour_never_shows_pace_marker(self):
-        # Pace applies only to weekly windows, never the 5h one (issue #125).
+    def test_a_window_past_its_reset_reads_as_just_reset(self):
+        # The cached 92% belongs to a window that already rolled over: show
+        # the 0% it is back at and the next reset, not "92% ... in 0m".
         from datetime import datetime, timedelta, timezone
 
-        now = 1_700_000_000.0
-        resets_at = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(hours=4)
-        usage = {"five_hour": {"pct": 90.0, "resets_at": resets_at.isoformat()}}
-        line = _format_usage_lines(usage, now)[0]
-        assert "pace" not in line
+        past = datetime.now(timezone.utc) - timedelta(minutes=20)
+        usage = {"scoped": [{"name": "Fable", "pct": 92.0, "resets_at": past.isoformat()}]}
+        line = _format_usage_lines(usage)[0]
+        # weekly windows keep their cadence: the next reset is a week on
+        assert line.startswith("Fable:   0%   resets ")
+        assert line.endswith("in 6d 23h  (just reset)")
 
     def test_scoped_ahead_of_pace_marker_when_under_limit(self):
         from datetime import datetime, timedelta, timezone
 
-        now = 1_700_000_000.0
-        resets_at = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(days=6)
+        now = time.time()  # the reset must still be ahead, or it reads as just reset
+        # 5.5 days out = 1.5 days elapsed: clear of the 24h post-reset grace
+        resets_at = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(days=5.5)
         usage = {"scoped": [{"name": "Fable", "pct": 50.0, "resets_at": resets_at.isoformat()}]}
         line = _format_usage_lines(usage, now)[0]
         assert "(ahead of pace)" in line

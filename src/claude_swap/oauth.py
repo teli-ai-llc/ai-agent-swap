@@ -535,6 +535,49 @@ def build_usage_result(data: dict) -> dict | None:
     return result if result else None
 
 
+# The per-model weekly limit every display leads with. The account-wide
+# 5-hour window is gone from the usage API, so what an account shows is this
+# model's limit and the 7-day one.
+PRIMARY_MODEL = "Fable"
+
+
+def scoped_window(usage: dict | None, name: str = PRIMARY_MODEL) -> dict | None:
+    """The per-model ``scoped`` window called ``name`` (case-insensitive), or
+    None when the account reports none."""
+    if not isinstance(usage, dict):
+        return None
+    for window in usage.get("scoped") or []:
+        if (
+            isinstance(window, dict)
+            and isinstance(window.get("name"), str)
+            and window["name"].lower() == name.lower()
+        ):
+            return window
+    return None
+
+
+def display_windows(usage: dict | None) -> list[tuple[str, str, dict]]:
+    """``(key, label, window)`` for each limit a display shows, in display
+    order: every per-model weekly window (``PRIMARY_MODEL`` first), then the
+    account-wide 7-day one. ``key`` is ``"scoped"`` or ``"seven_day"``. A
+    ``five_hour`` entry still sitting in an old cached reading is not shown:
+    that limit no longer exists."""
+    if not isinstance(usage, dict):
+        return []
+    scoped = [
+        w for w in usage.get("scoped") or []
+        if isinstance(w, dict)
+        and isinstance(w.get("name"), str)
+        and isinstance(w.get("pct"), (int, float))
+    ]
+    scoped.sort(key=lambda w: w["name"].lower() != PRIMARY_MODEL.lower())
+    out = [("scoped", w["name"], w) for w in scoped]
+    seven = usage.get("seven_day")
+    if isinstance(seven, dict) and isinstance(seven.get("pct"), (int, float)):
+        out.append(("seven_day", "7d", seven))
+    return out
+
+
 def relevant_windows(
     usage: dict | None, models: Sequence[str] = ()
 ) -> list[tuple[str, float, str | None]]:

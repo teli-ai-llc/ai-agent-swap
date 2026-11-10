@@ -12,11 +12,13 @@ import datetime as _dt
 import json
 import plistlib
 import sys
+from unittest.mock import patch
 from pathlib import Path
 
 import pytest
 
 from claude_swap import menubar
+from claude_swap.rules import AccountRule
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.switcher import USAGE_API_KEY
 
@@ -79,13 +81,21 @@ def test_settings_round_trip(tmp_path: Path):
     path = tmp_path / "menubar_settings.json"
     original = menubar.MenuBarSettings(
         show_account_name=False,
-        title_pct="5h",
+        title_pct="fable",
         refresh_interval=300,
         auto_switch_enabled=True,
     )
     original.save(path)
     loaded = menubar.MenuBarSettings.load(path)
     assert loaded == original
+
+
+def test_settings_saved_5h_title_loads_as_fable(tmp_path: Path):
+    # The 5-hour limit is gone: a title percentage saved as "5h" follows the
+    # limit that took its place.
+    path = tmp_path / "menubar_settings.json"
+    path.write_text('{"title_pct": "5h"}', encoding="utf-8")
+    assert menubar.MenuBarSettings.load(path).title_pct == "fable"
 
 
 def test_settings_corrupt_file_falls_back_to_defaults(tmp_path: Path):
@@ -110,7 +120,7 @@ def test_settings_ignores_unknown_and_bad_types(tmp_path: Path):
 
 
 _USAGE = {
-    "five_hour": {"pct": 42.0},
+    "scoped": [{"name": "Fable", "pct": 42.0}],
     "seven_day": {"pct": 18.0},
     "spend": {"pct": 30.0, "used": 3.0, "limit": 10.0},
 }
@@ -125,27 +135,35 @@ def test_tightest_pct_uses_max_window():
 def test_tightest_pct_none_for_non_dict_or_empty():
     assert menubar.tightest_pct("no credentials") is None
     assert menubar.tightest_pct(None) is None
-    assert menubar.tightest_pct({"spend": {"pct": 90.0}}) is None  # no 5h/7d
+    assert menubar.tightest_pct({"spend": {"pct": 90.0}}) is None  # no Fable/7d
+    # the 5-hour limit is gone: an old cached reading of it never counts
+    assert menubar.tightest_pct({"five_hour": {"pct": 90.0}}) is None
 
 
 def test_usage_summary_dict():
-    assert menubar.usage_summary(_USAGE) == "5h 42% · 7d 18% · $ 30%"
+    assert menubar.usage_summary(_USAGE) == "Fable 42% · 7d 18% · $ 30%"
 
 
 def test_usage_summary_partial_windows():
-    assert menubar.usage_summary({"five_hour": {"pct": 5.0}}) == "5h 5%"
+    assert menubar.usage_summary({"seven_day": {"pct": 5.0}}) == "7d 5%"
 
 
-def test_usage_summary_includes_scoped_model_limits():
-    # Per-model weekly limits (e.g. Fable) come through as usage["scoped"], after
-    # 5h/7d and before spend.
+def test_usage_summary_never_shows_the_removed_5h_limit():
+    # An old cached reading can still carry five_hour; it is not a limit any more.
+    usage = {"five_hour": {"pct": 82.0}, "seven_day": {"pct": 12.0}}
+    assert menubar.usage_summary(usage) == "7d 12%"
+    assert menubar.usage_summary({"five_hour": {"pct": 82.0}}) == "usage unavailable"
+
+
+def test_usage_summary_leads_with_model_limits():
+    # Per-model weekly limits come through as usage["scoped"]: Fable first,
+    # then any other model, then 7d and spend.
     usage = {
-        "five_hour": {"pct": 82.0},
         "seven_day": {"pct": 12.0},
-        "scoped": [{"name": "Fable", "pct": 4.0}],
+        "scoped": [{"name": "Opus", "pct": 9.0}, {"name": "Fable", "pct": 4.0}],
         "spend": {"pct": 30.0},
     }
-    assert menubar.usage_summary(usage) == "5h 82% · 7d 12% · Fable 4% · $ 30%"
+    assert menubar.usage_summary(usage) == "Fable 4% · Opus 9% · 7d 12% · $ 30%"
 
 
 def test_usage_summary_scoped_over_limit_marker():
@@ -160,7 +178,7 @@ def test_usage_summary_scoped_multiple_and_countdown():
             {"name": "Opus", "pct": 55.0},
         ],
     }
-    assert menubar.usage_summary(usage, _NOW) == "Fable 4% (2h 0m) · Opus 55%"
+    assert menubar.usage_summary(usage, _NOW) == "Fable 4% (resets in 2h 0m) · Opus 55%"
 
 
 def test_usage_summary_string_sentinel_passthrough():
@@ -175,19 +193,13 @@ def test_usage_summary_seven_day_ahead_of_pace_marker():
     # 1 day elapsed of the week, 50% used -> far ahead of the ~14% expected.
     usage = {"seven_day": {"pct": 50.0, "resets_at": _iso(6 * 86400)}}
     out = menubar.usage_summary(usage, _NOW, fetched_at=_NOW)
-    assert out == "7d 50% (ahead) (6d 0h)"
-
-
-def test_usage_summary_five_hour_never_shows_pace_marker():
-    usage = {"five_hour": {"pct": 90.0, "resets_at": _iso(4 * 3600)}}
-    out = menubar.usage_summary(usage, _NOW, fetched_at=_NOW)
-    assert "ahead" not in out
+    assert out == "7d 50% (resets in 6d 0h, ahead of pace)"
 
 
 def test_usage_summary_scoped_ahead_of_pace_marker():
     usage = {"scoped": [{"name": "Fable", "pct": 50.0, "resets_at": _iso(6 * 86400)}]}
     out = menubar.usage_summary(usage, _NOW, fetched_at=_NOW)
-    assert out == "Fable 50% (ahead) (6d 0h)"
+    assert out == "Fable 50% (resets in 6d 0h, ahead of pace)"
 
 
 def test_usage_summary_maxed_scoped_marker_wins_over_pace():
@@ -225,34 +237,34 @@ def test_usage_summary_scoped_no_pace_marker_on_window_rolled_to_zero():
 
 def test_format_account_label():
     label = menubar.format_account_label(2, "loc@papaya.asia", _USAGE)
-    assert label == "2  loc@papaya.asia  5h 42% · 7d 18% · $ 30%"
+    assert label == "2  loc@papaya.asia  Fable 42% · 7d 18% · $ 30%"
 
 
 def test_format_account_label_with_alias():
     label = menubar.format_account_label(2, "loc@papaya.asia", _USAGE, alias="dev")
-    assert label == "2  dev  (loc@papaya.asia)  5h 42% · 7d 18% · $ 30%"
+    assert label == "2  dev  (loc@papaya.asia)  Fable 42% · 7d 18% · $ 30%"
 
 
 def test_format_account_label_disabled_marker():
     label = menubar.format_account_label(2, "loc@papaya.asia", _USAGE, disabled=True)
-    assert label == "2  loc@papaya.asia  (disabled)  5h 42% · 7d 18% · $ 30%"
+    assert label == "2  loc@papaya.asia  (disabled)  Fable 42% · 7d 18% · $ 30%"
 
 
 # --- usage logging -------------------------------------------------------------
 
 def test_format_usage_log_full():
     usage = {
-        "five_hour": {"pct": 35.0, "clock": "06:59"},
+        "scoped": [{"name": "Fable", "pct": 35.0, "clock": "Jun 28 06:59"}],
         "seven_day": {"pct": 55.0, "clock": "Jun 29 21:59"},
     }
     assert menubar.format_usage_log("a@x.com", usage) == (
-        "usage a@x.com: 5h 35% (resets 06:59) · 7d 55% (resets Jun 29 21:59)"
+        "usage a@x.com: Fable 35% (resets Jun 28 06:59) · 7d 55% (resets Jun 29 21:59)"
     )
 
 
 def test_format_usage_log_without_clock():
-    usage = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 12.0}}
-    assert menubar.format_usage_log("a@x.com", usage) == "usage a@x.com: 5h 0% · 7d 12%"
+    usage = {"scoped": [{"name": "Fable", "pct": 0.0}], "seven_day": {"pct": 12.0}}
+    assert menubar.format_usage_log("a@x.com", usage) == "usage a@x.com: Fable 0% · 7d 12%"
 
 
 def test_format_usage_log_partial_window():
@@ -267,9 +279,9 @@ def test_format_usage_log_none_when_no_numeric_window():
 
 
 def test_usage_log_key_ignores_clock_tracks_pct():
-    u1 = {"five_hour": {"pct": 35.0, "clock": "06:59"}, "seven_day": {"pct": 55.0}}
-    u2 = {"five_hour": {"pct": 35.0, "clock": "07:59"}, "seven_day": {"pct": 55.0}}
-    u3 = {"five_hour": {"pct": 36.0}, "seven_day": {"pct": 55.0}}
+    u1 = {"scoped": [{"name": "Fable", "pct": 35.0, "clock": "06:59"}], "seven_day": {"pct": 55.0}}
+    u2 = {"scoped": [{"name": "Fable", "pct": 35.0, "clock": "07:59"}], "seven_day": {"pct": 55.0}}
+    u3 = {"scoped": [{"name": "Fable", "pct": 36.0}], "seven_day": {"pct": 55.0}}
     assert menubar._usage_log_key(u1) == menubar._usage_log_key(u2)  # clock-only change
     assert menubar._usage_log_key(u1) != menubar._usage_log_key(u3)  # pct change
     assert menubar._usage_log_key(None) == (None, None)
@@ -277,8 +289,8 @@ def test_usage_log_key_ignores_clock_tracks_pct():
 
 # --- title ---------------------------------------------------------------------
 
-def test_format_title_name_and_5h():
-    s = menubar.MenuBarSettings(show_account_name=True, title_pct="5h")
+def test_format_title_name_and_fable():
+    s = menubar.MenuBarSettings(show_account_name=True, title_pct="fable")
     assert menubar.format_title("loc@papaya.asia", _USAGE, s) == "⇄ loc · 42%"
 
 
@@ -292,8 +304,8 @@ def test_format_title_name_only_when_pct_off():
     assert menubar.format_title("loc@papaya.asia", _USAGE, s) == "⇄ loc"
 
 
-def test_format_title_5h_only():
-    s = menubar.MenuBarSettings(show_account_name=False, title_pct="5h")
+def test_format_title_fable_only():
+    s = menubar.MenuBarSettings(show_account_name=False, title_pct="fable")
     assert menubar.format_title("loc@papaya.asia", _USAGE, s) == "⇄ 42%"
 
 
@@ -324,13 +336,19 @@ def test_format_title_scoped_appends_model_limits():
     assert menubar.format_title("loc@papaya.asia", usage, s) == "⇄ loc · Fable 55%"
 
 
-def test_format_title_scoped_after_windows_multiple_models():
+def test_format_title_scoped_after_windows_names_only_the_other_models():
+    # Fable is already the title's first percentage, so it is not repeated.
     s = menubar.MenuBarSettings(show_account_name=False, title_pct="both", title_scoped=True)
     usage = {
         **_USAGE,
         "scoped": [{"name": "Fable", "pct": 55.0}, {"name": "Opus", "pct": 7.0}],
     }
-    assert menubar.format_title("loc@papaya.asia", usage, s) == "⇄ 42% · 18% · Fable 55% · Opus 7%"
+    assert menubar.format_title("loc@papaya.asia", usage, s) == "⇄ 55% · 18% · Opus 7%"
+
+
+def test_format_title_scoped_names_fable_when_the_percentage_is_7d_only():
+    s = menubar.MenuBarSettings(show_account_name=False, title_pct="7d", title_scoped=True)
+    assert menubar.format_title("loc@papaya.asia", _USAGE, s) == "⇄ 18% · Fable 42%"
 
 
 def test_format_title_scoped_off_by_default():
@@ -359,8 +377,11 @@ def test_format_title_both_drops_unavailable_windows():
 
 def test_format_title_both_keeps_available_window():
     s = menubar.MenuBarSettings(show_account_name=False, title_pct="both")
-    # only 5h present -> 7d dropped, no trailing separator
-    assert menubar.format_title("loc@x.com", {"five_hour": {"pct": 9.0}}, s) == "⇄ 9%"
+    # only Fable present -> 7d dropped, no trailing separator
+    usage = {"scoped": [{"name": "Fable", "pct": 9.0}]}
+    assert menubar.format_title("loc@x.com", usage, s) == "⇄ 9%"
+    # an old reading's five_hour is not a limit any more
+    assert menubar.format_title("loc@x.com", {"five_hour": {"pct": 9.0}}, s) == "⇄"
 
 
 # --- reset-time helpers --------------------------------------------------------
@@ -395,17 +416,17 @@ def test_live_countdown_none_when_passed_or_missing():
 
 def test_usage_summary_live_countdown_from_resets_at():
     usage = {
-        "five_hour": {"pct": 42.0, "resets_at": _iso(2 * 3600 + 33 * 60)},
+        "scoped": [{"name": "Fable", "pct": 42.0, "resets_at": _iso(2 * 86400 + 3 * 3600)}],
         "seven_day": {"pct": 18.0, "resets_at": _iso(86400 + 19 * 3600)},
         "spend": {"pct": 30.0},
     }
-    assert menubar.usage_summary(usage, _NOW) == "5h 42% (2h 33m) · 7d 18% (1d 19h) · $ 30%"
+    assert menubar.usage_summary(usage, _NOW) == "Fable 42% (resets in 2d 3h) · 7d 18% (resets in 1d 19h) · $ 30%"
 
 
-def test_usage_summary_omits_countdown_when_passed_or_missing():
-    # 5h reset already passed (stale data) -> omit; 7d has no resets_at -> omit
-    usage = {"five_hour": {"pct": 53.0, "resets_at": _iso(-60)}, "seven_day": {"pct": 8.0}}
-    assert menubar.usage_summary(usage, _NOW) == "5h 53% · 7d 8%"
+def test_usage_summary_omits_countdown_when_missing():
+    # no resets_at on either window -> no countdown, no stray parentheses
+    usage = {"scoped": [{"name": "Fable", "pct": 53.0}], "seven_day": {"pct": 8.0}}
+    assert menubar.usage_summary(usage, _NOW) == "Fable 53% · 7d 8%"
 
 
 # --- switch-history log parsing ------------------------------------------------
@@ -456,6 +477,9 @@ class _FakeAcct:
         self.usage = usage
         self.alias = alias
         self.disabled = disabled
+        self.rule = AccountRule()
+        self.kind = "oauth"
+        self.switchable = True
 
 
 class _FakeSnap:
@@ -522,18 +546,18 @@ def test_rolled_weekly_window_leaves_future_or_unknown_untouched():
 
 def test_usage_summary_reflects_passed_weekly_reset():
     # 7d reset a day ago: show it as reset (0%) with the next weekly boundary,
-    # from the static schedule alone. 5h is untouched (dynamic session window).
+    # from the static schedule alone. A window with no known reset is untouched.
     usage = {
-        "five_hour": {"pct": 10.0},
+        "scoped": [{"name": "Fable", "pct": 10.0}],
         "seven_day": {"pct": 95.0, "resets_at": _iso(-86400)},
     }
-    assert menubar.usage_summary(usage, _NOW) == "5h 10% · 7d 0% (6d 0h)"
+    assert menubar.usage_summary(usage, _NOW) == "Fable 10% · 7d 0% (resets in 6d 0h)"
 
 
 def test_usage_summary_scoped_reflects_passed_weekly_reset():
     usage = {"scoped": [{"name": "Fable", "pct": 100.0, "resets_at": _iso(-86400)}]}
     # rolled to 0% → the over-limit "(!)" marker is gone too
-    assert menubar.usage_summary(usage, _NOW) == "Fable 0% (6d 0h)"
+    assert menubar.usage_summary(usage, _NOW) == "Fable 0% (resets in 6d 0h)"
 
 
 def test_format_title_reflects_passed_weekly_reset():
@@ -617,3 +641,43 @@ class TestFrameworkBuildWarning:
         # The symptom is that everything looks healthy, so say so.
         msg = menubar.framework_build_warning("Python", "uv", "26.6.2")
         assert "logs nothing" in msg
+
+
+# --- best pick and reset clarity ---------------------------------------------
+
+
+def test_title_fable_reflects_a_passed_weekly_reset():
+    s = menubar.MenuBarSettings(show_account_name=False, title_pct="fable")
+    usage = {"scoped": [{"name": "Fable", "pct": 42.0, "resets_at": _iso(2 * 86400)}]}
+    assert menubar.format_title("a@x.com", usage, s, _NOW) == "⇄ 42%"
+    usage = {"scoped": [{"name": "Fable", "pct": 95.0, "resets_at": _iso(-86400)}]}
+    assert menubar.format_title("a@x.com", usage, s, _NOW) == "⇄ 0%"
+
+
+def test_account_label_stars_the_best_pick():
+    label = menubar.format_account_label(2, "a@x.com", {"five_hour": {"pct": 5.0}}, pick=True)
+    assert label.startswith("★ 2  a@x.com")
+
+
+def test_best_switch_label_names_target_and_reason():
+    assert menubar.best_switch_label(None) == "Switch to best"
+    pick = {"number": "3", "email": "c@x.com", "alias": "", "active": False,
+            "reason": "40% left this week · resets in 8h 0m"}
+    assert menubar.best_switch_label(pick) == (
+        "Switch to best → ★ c@x.com  (40% left this week · resets in 8h 0m)"
+    )
+    assert "already on" in menubar.best_switch_label({**pick, "active": True})
+
+
+def test_adapt_snapshot_picks_the_most_perishable_quota_under_smart():
+    soon = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 60.0, "resets_at": _iso(8 * 3600)}}
+    later = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 0.0, "resets_at": _iso(6 * 86400)}}
+    snap = _FakeSnap([
+        _FakeAcct("1", "a@x.com", True, _FakeEntry(last_good=later)),
+        _FakeAcct("2", "b@x.com", False, _FakeEntry(last_good=soon)),
+    ])
+    with patch("claude_swap.menubar.time.time", return_value=_NOW):
+        smart = menubar._adapt_snapshot(snap, "smart")
+        best = menubar._adapt_snapshot(snap, "best")
+    assert smart["best_pick"]["number"] == "2"
+    assert best["best_pick"]["number"] == "1"
