@@ -161,22 +161,12 @@ def _slim_credentials(creds_obj: dict) -> dict:
     return {"claudeAiOauth": creds_obj["claudeAiOauth"]}
 
 
-def export_accounts(
+def _export_envelope(
     switcher: ClaudeAccountSwitcher,
-    destination: str,
     account: str | None = None,
     full: bool = False,
-) -> None:
-    """Export accounts to a JSON file or stdout.
-
-    Args:
-        switcher: Initialized ClaudeAccountSwitcher.
-        destination: File path, or "-" for stdout.
-        account: Optional NUM|EMAIL to limit export to a single account.
-        full: When True, include the entire ~/.claude.json snapshot and the
-            entire credential object per account (same-PC backup). Default
-            False writes only oauthAccount and the account's own
-            claudeAiOauth login.
+) -> dict:
+    """The export envelope for every account, or for ``account`` alone.
 
     Raises:
         TransferError: malformed/missing data, unknown account.
@@ -290,7 +280,7 @@ def export_accounts(
         recorded_active if recorded_active in exported_nums else None
     )
 
-    envelope = {
+    return {
         "version": FORMAT_VERSION,
         "exportedAt": get_timestamp(),
         "exportedFrom": _PLATFORM_TAG.get(switcher.platform, "unknown"),
@@ -300,6 +290,41 @@ def export_accounts(
         "accounts": accounts_payload,
     }
 
+
+def export_text(
+    switcher: ClaudeAccountSwitcher,
+    account: str | None = None,
+    full: bool = False,
+) -> str:
+    """The export as JSON text, for a caller that carries it somewhere
+    itself (``cswap send`` pipes it to another machine over ssh). Same
+    content and errors as :func:`export_accounts`."""
+    return json.dumps(_export_envelope(switcher, account, full), indent=2)
+
+
+def export_accounts(
+    switcher: ClaudeAccountSwitcher,
+    destination: str,
+    account: str | None = None,
+    full: bool = False,
+) -> None:
+    """Export accounts to a JSON file or stdout.
+
+    Args:
+        switcher: Initialized ClaudeAccountSwitcher.
+        destination: File path, or "-" for stdout.
+        account: Optional NUM|EMAIL to limit export to a single account.
+        full: When True, include the entire ~/.claude.json snapshot and the
+            entire credential object per account (same-PC backup). Default
+            False writes only oauthAccount and the account's own
+            claudeAiOauth login.
+
+    Raises:
+        TransferError: malformed/missing data, unknown account.
+        CredentialReadError: failed to read credentials.
+    """
+    envelope = _export_envelope(switcher, account, full)
+    accounts_payload = envelope["accounts"]
     serialized = json.dumps(envelope, indent=2)
 
     if destination == "-":
@@ -338,7 +363,17 @@ def import_accounts(
         if not in_path.exists():
             raise TransferError(f"import file not found: {in_path}")
         text = in_path.read_text(encoding="utf-8")
+    import_text(switcher, text, force=force)
 
+
+def import_text(
+    switcher: ClaudeAccountSwitcher,
+    text: str,
+    force: bool = False,
+) -> None:
+    """Import accounts from export JSON already in hand (``cswap fetch``
+    reads it from another machine over ssh). Same rules, report and errors
+    as :func:`import_accounts`."""
     try:
         envelope = json.loads(text)
     except json.JSONDecodeError as exc:

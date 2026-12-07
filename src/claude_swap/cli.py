@@ -1050,6 +1050,15 @@ def main() -> None:
         from claude_swap.t3 import command
         command(argv[1:], prog=f"{_prog_name()} t3")
         return
+    if argv and argv[0] in ("env", "send", "fetch"):
+        # Other machines, reached over ssh (envs.py).
+        from claude_swap import envs
+        prog = f"{_prog_name()} {argv[0]}"
+        if argv[0] == "env":
+            envs.env_command(argv[1:], prog=prog)
+        else:
+            envs.copy_command(argv[1:], outward=argv[0] == "send", prog=prog)
+        return
     if argv and argv[0] == "auto":
         _auto_command(argv[1:])
         return  # only reachable in tests where sys.exit is mocked
@@ -1117,6 +1126,9 @@ Commands:
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
+  %(prog)s env [add|remove|check]     other machines running cswap, reached over ssh
+  %(prog)s send <machine> [pattern]   copy logins to another machine ('m*', '*@gmail*')
+  %(prog)s fetch <machine> [pattern]  copy logins from another machine to this one
   %(prog)s tui                        interactive dashboard (also: bare %(prog)s)
   %(prog)s t3 prepare <num|email>     prepare an account profile for T3
   %(prog)s t3 enable|disable|status  configure automatic T3 account sync
