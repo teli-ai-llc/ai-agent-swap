@@ -249,11 +249,8 @@ class BlockingSnapshotSwitcher(FakeSwitcher):
 
 def make_app(fake: FakeSwitcher):
     from claude_swap.tui.app import CswapApp
-    from claude_swap.tui.dashboard import DashboardScreen
 
-    # These tests exercise the card/menu interface retained by the macOS
-    # panel. The default terminal browser has its own integration tests.
-    return CswapApp(fake, dashboard_type=DashboardScreen)
+    return CswapApp(fake)
 
 
 async def settle(pilot) -> None:
@@ -272,22 +269,6 @@ async def settle(pilot) -> None:
 
 async def wait_event(event: threading.Event, timeout: float = 1.0) -> None:
     assert await asyncio.to_thread(event.wait, timeout)
-
-
-async def menu_select(pilot, action_id: str) -> None:
-    """Drive the dashboard menu: highlight the entry by id, press Enter."""
-    from textual.widgets import ListView
-
-    from claude_swap.tui.widgets import MenuItem
-
-    menu = pilot.app.screen.query_one("#menu", ListView)
-    items = list(menu.query(MenuItem))
-    menu.index = next(
-        i for i, item in enumerate(items) if item.action_id == action_id
-    )
-    await pilot.pause()
-    await pilot.press("enter")
-    await pilot.pause()
 
 
 # ---------------------------------------------------------------------------
@@ -643,60 +624,6 @@ class TestUsageRows:
         assert " · " not in narrow
 
 
-class TestMiniAccountText:
-    def test_seven_day_ahead_of_pace_marker(self):
-        from claude_swap.tui.widgets import mini_account_text
-
-        now = time.time()
-        entry = UsageEntry(
-            last_good={"seven_day": {"pct": 50.0, "resets_at": _iso_in(86400 * 6)}},
-            fetched_at=now,
-            age_s=0.0,
-        )
-        acc = make_account(1, entry=entry)
-        assert "(ahead)" in mini_account_text(acc, now).plain
-
-    def test_the_removed_five_hour_limit_is_not_shown(self):
-        from claude_swap.tui.widgets import mini_account_text
-
-        now = time.time()
-        entry = UsageEntry(
-            last_good={"five_hour": {"pct": 90.0, "resets_at": _iso_in(3600 * 4)}},
-            fetched_at=now,
-            age_s=0.0,
-        )
-        line = mini_account_text(make_account(1, entry=entry), now).plain
-        assert "5h" not in line and "90%" not in line
-        assert line.endswith("usage unknown")
-
-    def test_fable_leads_with_its_countdown_and_a_maxed_marker(self):
-        from claude_swap.tui.widgets import mini_account_text
-
-        now = time.time()
-        line = mini_account_text(
-            make_account(1, entry=make_entry(fable=92.0, pct7=63.0)), now
-        ).plain
-        assert "Fable 92% (" in line and "7d 63% (" in line
-        assert line.index("Fable 92%") < line.index("7d 63%")
-        assert "5h" not in line and "(!)" not in line
-        maxed = mini_account_text(
-            make_account(1, entry=make_entry(fable=100.0, pct7=63.0)), now
-        ).plain
-        assert "Fable 100% (" in maxed and "(!)" in maxed
-
-    def test_no_pace_marker_without_fetched_at(self):
-        from claude_swap.tui.widgets import mini_account_text
-
-        now = time.time()
-        entry = UsageEntry(
-            last_good={"seven_day": {"pct": 50.0, "resets_at": _iso_in(86400 * 6)}},
-            fetched_at=None,
-            age_s=None,
-        )
-        acc = make_account(1, entry=entry)
-        assert "pace" not in mini_account_text(acc, now).plain
-
-
 class TestRunAction:
     def test_captures_output_and_payload(self):
         def fn():
@@ -738,8 +665,17 @@ class TestRunAction:
 
 
 @pytest.mark.asyncio
-class TestDashboard:
-    async def test_panel_shows_full_cards_for_every_account(self, tmp_path):
+class TestMainScreen:
+    """What the main screen (home.py) draws and how its dialogs answer the
+    keyboard. Its machines, marks, copying and options are in test_home.py."""
+
+    @staticmethod
+    def _detail(app) -> str:
+        from textual.widgets import Static
+
+        return app.screen.query_one("#account-detail", Static).render().plain
+
+    async def test_detail_card_is_the_full_card_of_the_highlighted_account(self, tmp_path):
         fake = FakeSwitcher(
             [
                 make_account(1, active=True, entry=make_entry(47.0, 63.0)),
@@ -750,65 +686,33 @@ class TestDashboard:
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:
             await settle(pilot)
-            from claude_swap.tui.widgets import AccountsPanel
-
-            panel = app.screen.query_one(AccountsPanel).render().plain
-            assert "user1@example.com" in panel and panel.count("● active") == 1
-            # the inactive account is a full card too: bars and a reset time
-            # on both rows, Fable first — not a one-line summary. The old
+            card = self._detail(app)
+            assert "user1@example.com" in card and "● active" in card
+            await pilot.press("down")
+            # bars and a reset time on both rows, Fable first. The old
             # reading's 5-hour 92% is not a row any more.
-            other = panel.split("user2@example.com", 1)[1]
-            assert "━" in other and "54%" in other and "71%" in other
-            assert other.count("resets") == 2
-            assert other.index("Fable") < other.index("7d")
-            assert "5h" not in panel and "92%" not in panel
+            card = self._detail(app)
+            assert "user2@example.com" in card and "● active" not in card
+            assert "━" in card and "54%" in card and "71%" in card
+            assert card.count("resets") == 2
+            assert card.index("Fable") < card.index("7d")
+            assert "5h" not in card and "92%" not in card
 
-    async def test_panel_minis_when_inactive_cards_is_mini(self, tmp_path):
-        (tmp_path / "settings.json").write_text(
-            json.dumps({"schemaVersion": 1, "ui": {"inactiveCards": "mini"}})
-        )
+    async def test_an_account_out_of_auto_switch_says_so(self, tmp_path):
+        from textual.widgets import DataTable
+
         fake = FakeSwitcher(
-            [
-                make_account(1, active=True, entry=make_entry(47.0, 63.0)),
-                make_account(2, entry=make_entry(None, 71.0, fable=92.0)),
-            ],
-            tmp_path,
+            [make_account(1, active=True), make_account(2, disabled=True)], tmp_path
         )
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:
             await settle(pilot)
-            from claude_swap.tui.widgets import AccountsPanel
+            table = app.screen.query_one(DataTable)
+            assert str(table.get_cell_at((1, 3))) == "Auto-switch off"
+            await pilot.press("down")
+            assert "(disabled)" in self._detail(app)
 
-            panel = app.screen.query_one(AccountsPanel).render().plain
-            assert "user1@example.com" in panel and "● active" in panel
-            assert "resets" in panel  # the active card is still the full one
-            assert "user2@example.com" in panel and "Fable 92%" in panel
-            # the mini line has no bars — bar glyphs only in the active card
-            mini_part = panel.split("user2@example.com", 1)[1]
-            assert "━" not in mini_part
-
-    async def test_disabled_marker_on_active_card_and_mini(self, tmp_path):
-        # A disabled account is still shown; it's just annotated so the user
-        # can see it's held out of auto-rotation — on the full card when it's
-        # the active login, and on the one-line form otherwise.
-        fake = FakeSwitcher(
-            [
-                make_account(1, active=True, disabled=True),
-                make_account(2, disabled=True),
-            ],
-            tmp_path,
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            from claude_swap.tui.widgets import AccountsPanel
-
-            panel = app.screen.query_one(AccountsPanel).render().plain
-            assert "● active" in panel  # still the active card
-            # both the active card and the mini row carry the marker
-            assert panel.count("(disabled)") == 2
-
-    async def test_active_card_skips_absent_window_and_shows_scoped(self, tmp_path):
+    async def test_detail_card_skips_absent_window_and_shows_scoped(self, tmp_path):
         fake = FakeSwitcher(
             [
                 make_account(
@@ -822,260 +726,21 @@ class TestDashboard:
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:
             await settle(pilot)
-            from claude_swap.tui.widgets import AccountsPanel
+            card = self._detail(app)
+            assert "5h" not in card and "47%" not in card  # the removed limit
+            assert "7d " not in card  # annual plan: no invented row
+            assert "usage unknown" not in card
+            assert "Fable" in card and "62%" in card
 
-            panel = app.screen.query_one(AccountsPanel).render().plain
-            assert "5h" not in panel and "47%" not in panel  # the removed limit
-            assert "7d" not in panel  # annual plan: no invented row
-            assert "usage unknown" not in panel
-            assert "Fable" in panel and "62%" in panel
-
-    async def test_mini_line_skips_absent_window(self, tmp_path):
-        (tmp_path / "settings.json").write_text(
-            json.dumps({"schemaVersion": 1, "ui": {"inactiveCards": "mini"}})
-        )
+    async def test_vim_keys_move_the_cursor(self, tmp_path):
         fake = FakeSwitcher(
-            [
-                make_account(1, active=True),
-                make_account(2, entry=make_entry(pct7=None, fable=92.0)),
-            ],
-            tmp_path,
+            [make_account(1, active=True), make_account(2), make_account(3)], tmp_path
         )
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:
             await settle(pilot)
-            from claude_swap.tui.widgets import AccountsPanel
-
-            panel = app.screen.query_one(AccountsPanel).render().plain
-            mini_part = panel.split("user2@example.com", 1)[1]
-            assert "Fable 92%" in mini_part
-            assert "7d" not in mini_part and "5h" not in mini_part
-
-    async def test_menu_is_default_navigation_and_nests(self, tmp_path):
-        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            from textual.widgets import ListView
-
-            from claude_swap.tui.widgets import MenuItem
-
-            menu = app.screen.query_one("#menu", ListView)
-            ids = [item.action_id for item in menu.query(MenuItem)]
-            assert ids == [
-                "switch",
-                "auto",
-                "add-menu",
-                "disable-menu",
-                "rules-menu",
-                "pool-menu",
-                "remove-menu",
-                "theme-menu",
-                "quit",
-            ]
-            # nest into Add (index 2), then back out with escape
-            await pilot.press("down", "down", "enter")
-            await pilot.pause()
-            ids = [item.action_id for item in menu.query(MenuItem)]
-            assert ids == ["add-login", "add-token", "back"]
-            await pilot.press("escape")
-            await pilot.pause()
-            ids = [item.action_id for item in menu.query(MenuItem)]
-            assert ids[0] == "switch"
-
-    async def test_remove_menu_shows_alias_before_email(self, tmp_path):
-        fake = FakeSwitcher(
-            [
-                make_account(1, active=True, alias="dev"),
-                make_account(2, email="plain@example.com"),
-            ],
-            tmp_path,
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            from textual.widgets import ListView
-
-            from claude_swap.tui.widgets import MenuItem
-
-            await menu_select(pilot, "remove-menu")
-            from textual.widgets import Static
-
-            menu = app.screen.query_one("#menu", ListView)
-            labels = [
-                item.query_one(Static).render().plain for item in menu.query(MenuItem)
-            ]
-            assert any("dev (user1@example.com)" in label for label in labels)
-            assert any("plain@example.com" in label for label in labels)
-            assert not any("(plain@example.com)" in label for label in labels)
-
-    async def test_remove_menu_label_renders_bracket_tag_literally(self, tmp_path):
-        # The remove menu labels each account with `[{display_tag}]`, and an
-        # org name of "red" makes that literally "[red]" — a valid Rich
-        # color markup tag. MenuItem must render it as text, not consume it
-        # as styling (which would silently drop the tag from the label).
-        fake = FakeSwitcher(
-            [dataclasses.replace(make_account(1, active=True), org_name="red")],
-            tmp_path,
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            from textual.widgets import ListView, Static
-
-            from claude_swap.tui.widgets import MenuItem
-
-            await menu_select(pilot, "remove-menu")
-            menu = app.screen.query_one("#menu", ListView)
-            labels = [
-                item.query_one(Static).render().plain for item in menu.query(MenuItem)
-            ]
-            assert any("[red]" in label for label in labels)
-
-    async def test_back_menu_entry_pops_submenu(self, tmp_path):
-        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            from textual.widgets import ListView
-
-            from claude_swap.tui.widgets import MenuItem
-
-            await menu_select(pilot, "add-menu")
-            await menu_select(pilot, "back")
-            menu = app.screen.query_one("#menu", ListView)
-            ids = [item.action_id for item in menu.query(MenuItem)]
-            assert ids[0] == "switch"
-
-    async def test_vim_keys_move_menu_cursor(self, tmp_path):
-        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            from textual.widgets import ListView
-
-            menu = app.screen.query_one("#menu", ListView)
-            assert menu.index == 0
-            await pilot.press("j")
-            assert menu.index == 1
-            await pilot.press("k")
-            assert menu.index == 0
-
-    async def test_s_opens_switch_screen_and_enter_switches(self, tmp_path):
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            await pilot.press("s")
-            await pilot.pause()
-            from textual.widgets import ListView
-
-            from claude_swap.tui.dashboard import DashboardScreen, SwitchScreen
-            from claude_swap.tui.widgets import AccountItem
-
-            assert isinstance(app.screen, SwitchScreen)
-            listview = app.screen.query_one("#accounts", ListView)
-            items = list(listview.query(AccountItem))
-            assert [item.number for item in items] == ["1", "2"]
-            assert listview.index == 0  # starts on the active account
-            await pilot.press("down", "enter")
-            await settle(pilot)
-            assert ("switch_to", "2") in fake.calls
-            assert isinstance(app.screen, DashboardScreen)  # popped back
-            assert app.snapshot.active_number == "2"
-
-    async def test_switch_screen_escape_backs_out(self, tmp_path):
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            await pilot.press("enter")  # menu: Switch account…
-            await pilot.pause()
-            from claude_swap.tui.dashboard import DashboardScreen, SwitchScreen
-
-            assert isinstance(app.screen, SwitchScreen)
-            await pilot.press("escape")
-            await pilot.pause()
-            assert isinstance(app.screen, DashboardScreen)
-            assert not any(call[0] == "switch_to" for call in fake.calls)
-
-    async def test_remove_via_menu_confirms_then_removes(self, tmp_path):
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            await menu_select(pilot, "remove-menu")
-            await menu_select(pilot, "remove:2")
-            from claude_swap.tui.modals import ConfirmModal
-
-            assert isinstance(app.screen, ConfirmModal)
-            await pilot.press("y")
-            await settle(pilot)
-            assert ("remove", "2", True) in fake.calls
-
-    async def test_remove_via_menu_cancel_is_safe(self, tmp_path):
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            await menu_select(pilot, "remove-menu")
-            await menu_select(pilot, "remove:1")
-            await pilot.press("n")
-            await settle(pilot)
-            assert not any(call[0] == "remove" for call in fake.calls)
-
-    async def test_disable_via_menu_toggles_without_confirm(self, tmp_path):
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            await menu_select(pilot, "disable-menu")
-            await menu_select(pilot, "disable:2")  # no modal — direct action
-            await settle(pilot)
-            assert ("set_disabled", "2", True) in fake.calls
-            # the submenu pops back to root after the toggle
-            from textual.widgets import ListView
-
-            from claude_swap.tui.widgets import MenuItem
-
-            menu = app.screen.query_one("#menu", ListView)
-            ids = [item.action_id for item in menu.query(MenuItem)]
-            assert ids[0] == "switch"
-
-    async def test_disable_menu_row_reflects_state_and_re_enables(self, tmp_path):
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2, disabled=True)],
-            tmp_path,
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            await menu_select(pilot, "disable-menu")
-            from textual.widgets import ListView, Static
-
-            from claude_swap.tui.widgets import MenuItem
-
-            menu = app.screen.query_one("#menu", ListView)
-            labels = [
-                item.query_one(Static).render().plain for item in menu.query(MenuItem)
-            ]
-            # the already-disabled account offers to enable; the active one to disable
-            assert any("(disabled)" in label and "enable" in label for label in labels)
-            assert any("disable" in label and "(disabled)" not in label for label in labels)
-            # selecting the disabled account flips it back on
-            await menu_select(pilot, "disable:2")
-            await settle(pilot)
-            assert ("set_disabled", "2", False) in fake.calls
+            await pilot.press("j", "j", "k")
+            assert app.screen._selected_number == "2"
 
     async def test_modal_arrow_keys_choose_button(self, tmp_path):
         fake = FakeSwitcher(
@@ -1084,14 +749,13 @@ class TestDashboard:
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:
             await settle(pilot)
-            await menu_select(pilot, "remove-menu")
-            await menu_select(pilot, "remove:2")  # → confirm modal
+            await pilot.press("down", "x")  # → confirm modal
             # focus starts on the confirm button; → moves to Cancel, enter presses it
             await pilot.press("right", "enter")
             await settle(pilot)
             assert not any(call[0] == "remove" for call in fake.calls)
-            # reopen (menu index still on account 2), ← back to confirm, press it
-            await pilot.press("enter")
+            # reopen (still on account 2), ← back to confirm, press it
+            await pilot.press("x")
             await pilot.pause()
             await pilot.press("right", "left", "enter")
             await settle(pilot)
@@ -1106,13 +770,13 @@ class TestDashboard:
             await settle(pilot)
             assert fake.fetch_sets[-1] is None  # full on-demand pass
 
-    async def test_add_token_via_menu_passes_assume_yes(self, tmp_path):
+    async def test_add_token_passes_assume_yes(self, tmp_path):
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
         async with app.run_test(size=(100, 40)) as pilot:
             await settle(pilot)
-            await menu_select(pilot, "add-menu")
-            await menu_select(pilot, "add-token")
+            await pilot.press("a", "down", "enter")  # Add → from a token
+            await pilot.pause()
             from textual.widgets import Input
 
             app.screen.query_one("#token", Input).value = "sk-ant-oat01-test"
@@ -1128,8 +792,8 @@ class TestDashboard:
         app = make_app(fake)
         async with app.run_test(size=(100, 40)) as pilot:
             await settle(pilot)
-            await menu_select(pilot, "add-menu")
-            await menu_select(pilot, "add-token")
+            await pilot.press("a", "down", "enter")
+            await pilot.pause()
             from textual.widgets import Input
 
             app.screen.query_one("#token", Input).value = "sk-ant-oat01-test"
@@ -1143,15 +807,15 @@ class TestDashboard:
             await settle(pilot)
             assert not any(call[0] == "add_token" for call in fake.calls)
 
-    async def test_empty_state_hint_in_panel(self, tmp_path):
+    async def test_empty_state_says_how_to_add(self, tmp_path):
+        from textual.widgets import Static
+
         fake = FakeSwitcher([], tmp_path)
         app = make_app(fake)
         async with app.run_test(size=(100, 32)) as pilot:
             await settle(pilot)
-            from claude_swap.tui.widgets import AccountsPanel
-
-            panel = app.screen.query_one(AccountsPanel).render().plain
-            assert "No managed accounts yet" in panel
+            empty = app.screen.query_one("#home-empty", Static).render().plain
+            assert "No accounts yet" in empty and "a" in empty
 
     async def test_palette_is_disabled(self, tmp_path):
         from claude_swap.tui.app import CswapApp
@@ -1161,7 +825,7 @@ class TestDashboard:
 
 @pytest.mark.asyncio
 class TestSnapshotLanes:
-    """The normal / store-only refresh lanes, driven through the dashboard."""
+    """The normal / store-only refresh lanes, driven through the app."""
 
     def _fake(self, tmp_path):
         return FakeSwitcher(
@@ -1352,7 +1016,7 @@ class TestAutoScreen:
             badge = app.screen.query_one("#mode-badge", Static)
             assert badge.render().plain.strip() == "LIVE"
 
-    async def test_model_limit_cycles_saves_and_restarts_engine(
+    async def test_model_limit_toggles_saves_and_restarts_engine(
         self, tmp_path, fake_engine
     ):
         fake = FakeSwitcher(
@@ -1372,29 +1036,28 @@ class TestAutoScreen:
             from textual.widgets import Static
 
             summary = screen.query_one("#auto-summary", Static)
-            assert "model limit off" in summary.render().plain
-            # off → Fable (the per-model window the accounts report)
+            assert "watches every model's limit" in summary.render().plain
+            # all → fable
             await pilot.press("m")
             await settle(pilot)
-            assert screen._settings.model == "Fable"
-            assert "model limit Fable" in summary.render().plain
+            assert screen._settings.model == "fable"
+            assert "watches only Fable's limit" in summary.render().plain
+            assert app.routing_models == ("Fable",)
             raw = json.loads((tmp_path / "settings.json").read_text())
-            assert raw["autoswitch"]["model"] == "Fable"
+            assert raw["autoswitch"]["model"] == "fable"
             # the engine's model axes are fixed at construction: restarted,
             # same mode, on the new settings
             assert fake_engine.instances[0].stopped is True
-            assert fake_engine.instances[1].settings.model == "Fable"
+            assert fake_engine.instances[1].settings.model == "fable"
             assert fake_engine.instances[1].dry_run is True
-            # Fable → all → off (the key is removed again)
+            # fable → all
             await pilot.press("m")
             await settle(pilot)
             assert screen._settings.model == "all"
-            await pilot.press("m")
-            await settle(pilot)
-            assert screen._settings.model is None
+            assert app.routing_models == ("all",)
             raw = json.loads((tmp_path / "settings.json").read_text())
-            assert "model" not in raw.get("autoswitch", {})
-            assert "model limit off" in summary.render().plain
+            assert raw["autoswitch"]["model"] == "all"
+            assert "watches every model's limit" in summary.render().plain
 
     async def test_back_stops_engine_and_restores_fetching(
         self, tmp_path, fake_engine
@@ -1407,9 +1070,9 @@ class TestAutoScreen:
             await self._open(pilot)
             await pilot.press("escape")
             await settle(pilot)
-            from claude_swap.tui.dashboard import DashboardScreen
+            from claude_swap.tui.home import HomeScreen
 
-            assert isinstance(app.screen, DashboardScreen)
+            assert isinstance(app.screen, HomeScreen)
             assert fake_engine.instances[0].stopped is True
             assert app._store_only is False
 
@@ -1483,9 +1146,9 @@ class TestAutoScreen:
             assert fake_engine.instances[0].wakes == 0
             await pilot.press("escape")
             await settle(pilot)
-            from claude_swap.tui.dashboard import DashboardScreen
+            from claude_swap.tui.home import HomeScreen
 
-            assert isinstance(app.screen, DashboardScreen)
+            assert isinstance(app.screen, HomeScreen)
 
     async def test_threshold_clamps_and_keeps_meaningful_decimals(
         self, tmp_path, fake_engine
@@ -1711,39 +1374,12 @@ class TestThemeWiring:
             app.action_toggle_theme(); await pilot.pause()
             assert app.theme == "cswap-dark"           # → back to dark
 
-    async def test_theme_menu_marks_current_and_applies(self, tmp_path):
-        from textual.widgets import ListView, Static
 
-        from claude_swap.tui.widgets import MenuItem
-
-        fake = FakeSwitcher([make_account("1", active=True)], tmp_path)
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            assert app._theme_name == "auto"  # default
-            await menu_select(pilot, "theme-menu")
-            menu = app.screen.query_one("#menu", ListView)
-            labels = [it.query_one(Static).render().plain for it in menu.query(MenuItem)]
-            assert any("dark" in lbl for lbl in labels)
-            assert any("light" in lbl for lbl in labels)
-            current = next(lbl for lbl in labels if "auto" in lbl)
-            assert "●" in current  # the current theme is marked
-            await menu_select(pilot, "theme:light")
-            assert app._theme_name == "light"
-            assert app.theme == "cswap-light"
-
-
-
-@pytest.mark.asyncio
-class TestAccountRulesUI:
-    """rules.py in the TUI: chips and ticks on the cards, the editor modal,
-    and the auto view's priority-aware candidate list."""
-
+class TestAccountCardHeader:
     def test_card_header_meta_moves_to_its_own_line_when_it_does_not_fit(self):
-        """Chips + over-limit marker + age are one group: on the header line
-        when the whole thing fits, else on the next line, right-aligned —
-        never wrapped mid-phrase by the terminal ("⛔ over" / "hard limit")."""
-        from claude_swap.rules import AccountRule
+        """The age note sits on the header line when the whole thing fits,
+        else on the next line, right-aligned — never wrapped mid-phrase by
+        the terminal."""
         from claude_swap.tui.widgets import account_card_text
 
         acc = dataclasses.replace(
@@ -1751,17 +1387,19 @@ class TestAccountRulesUI:
                 3, email="jawad.alsahlani@teli.ai",
                 entry=make_entry(60.0, 82.0, scoped=[("Fable", 99.0)], age_s=300),
             ),
-            rule=AccountRule(hard_limit=50.0, priority=3),
-            org_name="jawad.alsahlani@teli.ai's Organization",
+            org_name="jawad.alsahlani@teli.ai's Organization — Platform Engineering",
         )
-        meta = "p3 · hard 50%   ⛔ over hard limit   · 5m ago"
+        meta = "· 5m ago"
 
         wide = account_card_text(acc, 140, threshold=99.0, now=time.time()).plain.split("\n")
         assert wide[0].endswith(meta) and "Fable" in wide[1]
 
         lines = account_card_text(acc, 100, threshold=99.0, now=time.time()).plain.split("\n")
-        assert lines[0] == " 3  jawad.alsahlani@teli.ai  [jawad.alsahlani@teli.ai's Organization]"
-        assert lines[1].endswith(meta) and len(lines[1]) == 100 - 1  # right-aligned to the width
+        assert lines[0] == (
+            " 3  jawad.alsahlani@teli.ai"
+            "  [jawad.alsahlani@teli.ai's Organization — Platform Engineering]"
+        )
+        assert lines[1].endswith(meta) and len(lines[1]) == 100  # right-aligned to the width
         assert lines[1].startswith("    ") and lines[2].lstrip().startswith("Fable")
         assert all(len(line) <= 100 for line in lines)
 
@@ -1771,272 +1409,3 @@ class TestAccountRulesUI:
         acc = make_account(1, active=True, entry=make_entry(10.0, 20.0))
         lines = account_card_text(acc, 60, threshold=99.0, now=time.time()).plain.split("\n")
         assert lines[0].endswith("● active") and lines[1].lstrip().startswith("7d")
-
-    async def test_card_shows_rule_chips_hard_tick_and_over_limit_marker(self, tmp_path):
-        from claude_swap.rules import AccountRule
-
-        fake = FakeSwitcher(
-            [
-                make_account(1, active=True, entry=make_entry(47.0, 63.0)),
-                dataclasses.replace(
-                    make_account(2, entry=make_entry(30.0, 10.0)),
-                    rule=AccountRule(swap_limit=80.0, hard_limit=50.0, priority=2),
-                ),
-                dataclasses.replace(
-                    make_account(3, entry=make_entry(None, 55.0)),
-                    rule=AccountRule(hard_limit=50.0, priority=2),
-                ),
-            ],
-            tmp_path,
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await settle(pilot)
-            from claude_swap.tui.widgets import AccountsPanel, bar_cells
-            from claude_swap.tui.theme import Palette
-
-            panel = app.screen.query_one(AccountsPanel).render()
-            plain = panel.plain
-            card1 = plain.split("user2@example.com", 1)[0]
-            assert "p2" not in card1 and "hard" not in card1  # default rule: no chips
-            card2 = plain.split("user2@example.com", 1)[1].split("user3@example.com", 1)[0]
-            assert "p2 · swap 80% · hard 50%" in card2
-            # 7d 10% < 50%; the old reading's 5-hour 30% plays no part
-            assert "over hard limit" not in card2
-            card3 = plain.split("user3@example.com", 1)[1]
-            assert "p2 · hard 50%" in card3
-            assert "⛔ over hard limit" in card3  # 55% >= 50%
-            # the hard-limit tick is drawn in the critical color, the swap
-            # tick in the warning color, at their own positions
-            cells = bar_cells(10.0, 20, threshold=80.0, hard_limit=50.0, palette=Palette.DARK)
-            styles = {i: str(span.style) for span in cells.spans for i in range(span.start, span.end)}
-            assert styles[10] == Palette.DARK.sev_crit  # 50% of 20 cells
-            assert styles[16] == Palette.DARK.sev_warn  # 80% of 20 cells
-
-    def test_over_hard_limit_counts_fable_when_auto_switch_watches_it(self):
-        """The marker follows the windows the engine holds the limit against:
-        the 7-day one always, a model's only when auto-switch is set to
-        watch it — and never the removed 5-hour one."""
-        from claude_swap.rules import AccountRule
-        from claude_swap.tui.widgets import account_card_text, mini_account_text
-
-        now = time.time()
-        rule = AccountRule(hard_limit=50.0)
-        fable_over = dataclasses.replace(
-            make_account(2, entry=make_entry(None, 10.0, fable=55.0)), rule=rule
-        )
-        assert "over hard limit" not in account_card_text(fable_over, 120, now=now).plain
-        for models in (("Fable",), ("all",)):
-            card = account_card_text(fable_over, 120, now=now, models=models).plain
-            assert "⛔ over hard limit" in card
-            assert "⛔ hard limit" in mini_account_text(fable_over, now, models=models).plain
-        old_5h = dataclasses.replace(
-            make_account(3, entry=make_entry(55.0, 10.0, fable=10.0)), rule=rule
-        )
-        card = account_card_text(old_5h, 120, now=now, models=("all",)).plain
-        assert "over hard limit" not in card
-
-    async def test_rules_menu_opens_editor_and_saves(self, tmp_path):
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        saved: list[tuple] = []
-
-        def set_account_rule(number, **kwargs):
-            saved.append((number, kwargs))
-            print(f"Rule Account-{number}: ok")
-
-        fake.set_account_rule = set_account_rule
-        app = make_app(fake)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await settle(pilot)
-            await menu_select(pilot, "rules-menu")
-            from textual.widgets import ListView, Input
-
-            from claude_swap.tui.widgets import MenuItem
-
-            menu = app.screen.query_one("#menu", ListView)
-            ids = [item.action_id for item in menu.query(MenuItem)]
-            assert ids == ["rule:1", "rule:2", "back"]
-            labels = [
-                getattr(r := item.query_one("Static").render(), "plain", str(r))
-                for item in menu.query(MenuItem)
-            ]
-            assert "defaults" in labels[1]
-            await menu_select(pilot, "rule:2")
-            from claude_swap.tui.modals import RuleModal
-
-            assert isinstance(app.screen, RuleModal)
-            app.screen.query_one("#swap", Input).value = "95"
-            app.screen.query_one("#hard", Input).value = "50"
-            app.screen.query_one("#priority", Input).value = "2"
-            await pilot.press("enter")
-            await settle(pilot)
-            assert saved == [
-                ("2", {"swap_limit": 95.0, "hard_limit": 50.0, "hard_taper": False, "priority": 2})
-            ]
-
-    async def test_rule_editor_accepts_pace_as_the_hard_limit(self, tmp_path):
-        from claude_swap.rules import PACE
-
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        saved: list[tuple] = []
-        fake.set_account_rule = lambda number, **kw: saved.append((number, kw))
-        app = make_app(fake)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await settle(pilot)
-            app.open_rule_editor("2")
-            await pilot.pause()
-            from textual.widgets import Input
-
-            app.screen.query_one("#hard", Input).value = "pace"
-            await pilot.press("enter")
-            await settle(pilot)
-            assert saved == [
-                ("2", {"swap_limit": None, "hard_limit": PACE, "hard_taper": False, "priority": 1})
-            ]
-
-    async def test_rule_editor_rejects_bad_input_and_defaults_button_resets(self, tmp_path):
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        saved: list[tuple] = []
-        fake.set_account_rule = lambda number, **kw: saved.append((number, kw))
-        app = make_app(fake)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await settle(pilot)
-            app.open_rule_editor("2")
-            await pilot.pause()
-            from textual.widgets import Button, Input, Static
-
-            app.screen.query_one("#hard", Input).value = "150"
-            await pilot.press("enter")
-            await pilot.pause()
-            from claude_swap.tui.modals import RuleModal
-
-            assert isinstance(app.screen, RuleModal)  # still open
-            rendered = app.screen.query_one("#form-error", Static).render()
-            assert "hard limit must be between" in getattr(rendered, "plain", str(rendered))
-            assert saved == []
-            app.screen.query_one("#defaults", Button).press()
-            await settle(pilot)
-            assert saved == [("2", {"reset": True})]
-
-    async def test_auto_view_candidates_rank_by_priority_and_mark_hard_limit(
-        self, tmp_path, fake_engine
-    ):
-        from claude_swap.rules import AccountRule
-
-        fake = FakeSwitcher(
-            [
-                make_account(1, active=True, entry=make_entry(96.0, 20.0)),
-                dataclasses.replace(
-                    make_account(2, entry=make_entry(10.0, 5.0)),
-                    rule=AccountRule(hard_limit=50.0, priority=2),
-                ),
-                make_account(3, entry=make_entry(70.0, 5.0)),
-                dataclasses.replace(
-                    make_account(4, entry=make_entry(55.0, 5.0)),
-                    rule=AccountRule(hard_limit=50.0, priority=2),
-                ),
-            ],
-            tmp_path,
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await settle(pilot)
-            await pilot.press("g")
-            await pilot.pause()
-            await settle(pilot)
-            from textual.widgets import Static
-
-            plain = app.screen.query_one("#candidates", Static).render().plain
-            # priority 1 (70% used) ranks above the roomier priority-2 backup
-            assert plain.index("user3@example.com") < plain.index("user2@example.com")
-            # the capped backup is marked and sorts last
-            assert "at hard limit 50%" in plain
-            assert plain.index("user2@example.com") < plain.index("user4@example.com")
-            assert "p2" in plain
-
-
-@pytest.mark.asyncio
-class TestAccountsPanelCap:
-    """CSWAP_MAX_ACCOUNT_CARDS — the menu bar panel's fixed-height host.
-
-    The cap lives on ``#accounts-scroll`` (a VerticalScroll) rather than on
-    the AccountsPanel Static inside it: Textual only routes the mouse wheel
-    to widgets with a layout or children, so a capped Static showed a
-    scrollbar and ignored every wheel event.
-    """
-
-    @staticmethod
-    def _five(tmp_path):
-        # header + Fable + 7d: the 3-row card the cap is sized for
-        entry = make_entry(50.0, 60.0, fable=40.0)
-        return FakeSwitcher(
-            [make_account(1, active=True, entry=entry)]
-            + [make_account(n, entry=entry) for n in range(2, 6)],
-            tmp_path,
-        )
-
-    async def test_uncapped_panel_grows_with_every_account(self, tmp_path, monkeypatch):
-        from claude_swap.tui.dashboard import CARD_GAP, CARD_ROWS, PANEL_CHROME
-
-        monkeypatch.delenv("CSWAP_MAX_ACCOUNT_CARDS", raising=False)
-        app = make_app(self._five(tmp_path))
-        async with app.run_test(size=(100, 60)) as pilot:
-            await settle(pilot)
-            scroll = app.screen.query_one("#accounts-scroll")
-            assert app.max_account_cards is None
-            assert scroll.styles.max_height is None
-            # all five full cards on screen — and the constants the cap (and the
-            # Swift panel) are built on match what a card really renders to
-            assert scroll.outer_size.height == PANEL_CHROME + 5 * CARD_ROWS + 4 * CARD_GAP
-            assert scroll.max_scroll_y == 0
-
-    async def test_capped_panel_stops_at_n_cards(self, tmp_path, monkeypatch):
-        from claude_swap.tui.dashboard import accounts_panel_max_height
-
-        monkeypatch.setenv("CSWAP_MAX_ACCOUNT_CARDS", "3")
-        app = make_app(self._five(tmp_path))
-        async with app.run_test(size=(100, 60)) as pilot:
-            await settle(pilot)
-            scroll = app.screen.query_one("#accounts-scroll")
-            assert app.max_account_cards == 3
-            assert scroll.outer_size.height == accounts_panel_max_height(3) == 14
-            # more content than fits: the container scrolls, the menu stays put
-            assert scroll.max_scroll_y > 0
-            menu_y = app.screen.query_one("#menu").region.y
-            assert menu_y < accounts_panel_max_height(3) + 4
-
-    async def test_capped_panel_scrolls_with_the_mouse_wheel(self, tmp_path, monkeypatch):
-        from textual.events import MouseScrollDown, MouseScrollUp
-
-        monkeypatch.setenv("CSWAP_MAX_ACCOUNT_CARDS", "3")
-        app = make_app(self._five(tmp_path))
-        async with app.run_test(size=(100, 60)) as pilot:
-            await settle(pilot)
-            scroll = app.screen.query_one("#accounts-scroll")
-            assert scroll.allow_vertical_scroll
-            assert scroll.scroll_y == 0
-            await pilot._post_mouse_events([MouseScrollDown], "#accounts-scroll", offset=(10, 5), times=3)
-            await pilot.pause()
-            assert scroll.scroll_y > 0
-            # the last card is reachable
-            for _ in range(20):
-                await pilot._post_mouse_events([MouseScrollDown], "#accounts-scroll", offset=(10, 5))
-            await pilot.pause()
-            assert scroll.scroll_y == scroll.max_scroll_y
-            await pilot._post_mouse_events([MouseScrollUp], "#accounts-scroll", offset=(10, 5), times=3)
-            await pilot.pause()
-            assert scroll.scroll_y < scroll.max_scroll_y
-
-    async def test_garbage_cap_is_ignored(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("CSWAP_MAX_ACCOUNT_CARDS", "lots")
-        app = make_app(self._five(tmp_path))
-        async with app.run_test(size=(100, 60)) as pilot:
-            await settle(pilot)
-            assert app.max_account_cards is None
-            assert app.screen.query_one("#accounts-scroll").styles.max_height is None

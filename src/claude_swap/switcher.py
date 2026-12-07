@@ -62,16 +62,6 @@ from claude_swap.models import (
     get_timestamp,
     normalize_alias,
 )
-from claude_swap.rules import (
-    KEEP,
-    AccountRule,
-    apply_rule,
-    cap_headroom,
-    effective_threshold,
-    resolve_rule,
-    rule_from_record,
-    week_progress,
-)
 from claude_swap.printer import (
     abbreviate_path,
     accent,
@@ -95,7 +85,7 @@ from claude_swap.paths import (
 )
 from claude_swap.process_detection import get_running_instances
 from claude_swap import poll_policy
-from claude_swap.settings import load_settings, parse_model_names, settings_path
+from claude_swap.settings import counted_models, load_settings, settings_path
 from claude_swap.usage_store import (
     FetchRecord,
     UsageEntry,
@@ -125,6 +115,23 @@ _FETCH_STAGGER_S = 0.25
 # serve TTL the data is current by design (that is the polling cadence), so
 # an age note there would be permanent noise.
 _USAGE_AGE_NOTE_S = poll_policy.SERVE_TTL_S
+
+# Slot-record keys that older versions wrote to ``sequence.json`` and nothing
+# reads any more (see ``_get_sequence_data``).
+_RETIRED_ACCOUNT_KEYS = (
+    "poolAccountId",
+    "poolOwned",
+    "poolShared",
+    "poolShareSwapLimit",
+    "poolShareHardLimit",
+    "poolShareHardPace",
+    "poolShareHardTaper",
+    "swapLimit",
+    "hardLimit",
+    "hardLimitPace",
+    "hardLimitTaper",
+    "priority",
+)
 
 
 def _pace_marker(window: dict, fetched_at: float | None) -> str:
@@ -1783,10 +1790,6 @@ class ClaudeAccountSwitcher:
                     usage=entries[n],
                     alias=alias,
                     disabled=self._disabled_from_data(seq_data, n),
-                    rule=rule_from_record(seq_data.get("accounts", {}).get(n)),
-                    pool_account_id=seq_data.get("accounts", {}).get(n, {}).get("poolAccountId"),
-                    pool_owned=bool(seq_data.get("accounts", {}).get(n, {}).get("poolOwned")),
-                    pool_shared=seq_data.get("accounts", {}).get(n, {}).get("poolShared"),
                 )
             )
         return AccountsSnapshot(
@@ -1841,24 +1844,17 @@ class ClaudeAccountSwitcher:
             return self._poll_inputs_cache[1]
         loaded = load_settings(self.backup_dir)
         set_dead_token_strikes(loaded.dead_token_strikes)
-        inputs = (loaded.threshold, parse_model_names(loaded.model))
+        inputs = (loaded.threshold, counted_models(loaded.model))
         self._poll_inputs_cache = (mtime, inputs)
         return inputs
-
-    def routing_strategy(self) -> str:
-        """The configured auto-switch strategy (``best`` when unreadable)."""
-        try:
-            return load_settings(self.backup_dir).strategy
-        except Exception:  # noqa: BLE001 - display/ranking must never fail here
-            return "best"
 
     def best_pick(
         self,
         accounts_info: list | None = None,
         entries: dict[str, UsageEntry] | None = None,
     ) -> tuple[str | None, dict[str, recommend.Outlook]]:
-        """``(best pick, every account's outlook)`` under the configured
-        strategy and models (recommend.py) — the ★ the list views show.
+        """``(best pick, every account's outlook)`` under the smart ranking
+        and the configured models (recommend.py) — the ★ the list views show.
 
         Reads the stored usage (no fetch) unless ``entries`` is given. Only
         accounts in rotation can be the pick: switchable, not disabled, OAuth,
@@ -1870,25 +1866,21 @@ class ClaudeAccountSwitcher:
         data = self._get_sequence_data() or {}
         threshold, models = self._poll_policy_inputs()
         now = self._usage_store.clock()
-        rules = self.account_rules()
         outlooks: dict[str, recommend.Outlook] = {}
-        eligible: dict[str, tuple[dict, AccountRule]] = {}
+        eligible: dict[str, dict] = {}
         for info in accounts_info:
             num = str(info[0])
             entry = entries.get(num)
             usage = None if entry is None or entry.sentinel else entry.last_good
-            rule = resolve_rule(rules.get(num, AccountRule()), usage, now)
-            outlooks[num] = recommend.outlook(usage, rule, models, now)
+            outlooks[num] = recommend.outlook(usage, models, now)
             if (
                 isinstance(usage, dict)
                 and self._account_is_switchable(num)
                 and not self._disabled_from_data(data, num)
                 and self.account_kind_for(num) != "api_key"
             ):
-                eligible[num] = (usage, rule)
-        pick = recommend.best(
-            eligible, models, now, strategy=self.routing_strategy(), threshold=threshold
-        )
+                eligible[num] = usage
+        pick = recommend.best(eligible, models, now, threshold=threshold)
         return (pick[0] if pick else None), outlooks
 
     def switchable_account_numbers(self) -> list[str]:
@@ -1982,102 +1974,6 @@ class ClaudeAccountSwitcher:
                 )
         else:
             print(dimmed("  It is back in the rotation."))
-
-    def account_rules(self) -> dict[str, AccountRule]:
-        """Every managed slot's switching rule (see ``rules.py``); unedited
-        slots read as the default rule."""
-        data = self._get_sequence_data() or {}
-        return {
-            str(num): rule_from_record(record)
-            for num, record in (data.get("accounts") or {}).items()
-        }
-
-    def account_rule(self, account_num: str) -> AccountRule:
-        data = self._get_sequence_data() or {}
-        return rule_from_record((data.get("accounts") or {}).get(str(account_num)))
-
-    def slot_pool_info(self, num: str) -> tuple[str | None, bool]:
-        """``(poolAccountId, poolOwned)`` for a slot; ``(None, False)`` when the
-        slot is purely local or unknown."""
-        data = self._get_sequence_data() or {}
-        record = (data.get("accounts") or {}).get(str(num)) or {}
-        account_id = record.get("poolAccountId")
-        if not isinstance(account_id, str) or not account_id:
-            return None, False
-        return account_id, bool(record.get("poolOwned"))
-
-    def set_slot_pool_info(self, num: str, account_id: str | None, owned: bool, *, shared: bool | None = None) -> None:
-        """Link (or unlink, with ``account_id=None``) a slot to a pool row."""
-        with FileLock(self.lock_file):
-            data = self._get_sequence_data() or {}
-            record = (data.get("accounts") or {}).get(str(num))
-            if record is None:
-                raise AccountNotFoundError(f"no account in slot {num}")
-            if account_id:
-                record["poolAccountId"] = account_id
-                record["poolOwned"] = bool(owned)
-                if shared is not None:
-                    record["poolShared"] = shared
-            else:
-                record.pop("poolAccountId", None)
-                record.pop("poolOwned", None)
-                record.pop("poolShared", None)
-                # what the owner last allowed (pool/sync.py) means nothing unlinked
-                record.pop("poolShareSwapLimit", None)
-                record.pop("poolShareHardLimit", None)
-                record.pop("poolShareHardPace", None)
-            data["lastUpdated"] = get_timestamp()
-            self._write_json(self.sequence_file, data)
-
-    def set_account_rule(
-        self,
-        identifier: str,
-        *,
-        swap_limit=KEEP,
-        hard_limit=KEEP,
-        priority=KEEP,
-        reset: bool = False,
-        quiet: bool = False,
-        hard_taper=KEEP,
-    ) -> tuple[str, str, AccountRule]:
-        """Set (or clear) a slot's swap limit / hard limit / priority.
-
-        Values are already parsed (``rules.parse_*``); ``KEEP`` leaves a
-        field alone and ``reset`` clears all three first. The rule takes
-        effect on the auto engine's next tick and in the usage-aware manual
-        strategies immediately — no restart. Returns ``(num, email, rule)``.
-
-        Raises:
-            ConfigError: no accounts are managed yet, or the email is ambiguous.
-            AccountNotFoundError: identifier doesn't match any account.
-        """
-        if not self.sequence_file.exists():
-            raise ConfigError("No accounts are managed yet")
-        account_num, email, _ = self.resolve_account(identifier)
-        data = self._get_sequence_data() or {}
-        record = data.get("accounts", {}).get(account_num)
-        if not record:
-            raise AccountNotFoundError(f"Account-{account_num} does not exist")
-        rule = apply_rule(
-            record,
-            swap_limit=swap_limit,
-            hard_limit=hard_limit,
-            hard_taper=hard_taper,
-            priority=priority,
-            reset=reset,
-        )
-        data["lastUpdated"] = get_timestamp()
-        self._write_json(self.sequence_file, data)
-        summary = rule.summary() or "defaults"
-        self._logger.info(f"Rule for account {account_num} ({email}): {summary}")
-        if not quiet:
-            print(f"{accent('Rule')} Account-{account_num} ({email}): {summary}")
-            if rule.swap_limit is not None and rule.swap_limit >= rule.hard_limit:
-                print(dimmed(
-                    "  swap limit is at or above the hard limit — this account "
-                    "is only ever left at its hard limit."
-                ))
-        return account_num, email, rule
 
     def account_kind_for(self, account_num: str) -> str:
         """Public wrapper: ``"api_key"`` or ``"oauth"`` (setup-tokens read as oauth)."""
@@ -3102,8 +2998,16 @@ class ClaudeAccountSwitcher:
             with strict: ConfigError, backup unchanged
 
         Guarding each caller was the alternative and it is 27 edits that the
-        28th forgets. This is the reader; the distinction belongs here."""
-        return self._read_json(self.sequence_file, strict=True)
+        28th forgets. This is the reader; the distinction belongs here.
+
+        Slot-record keys of retired features are dropped here, so they are
+        ignored on read and left out of the next write."""
+        data = self._read_json(self.sequence_file, strict=True)
+        for record in ((data or {}).get("accounts") or {}).values():
+            if isinstance(record, dict):
+                for key in _RETIRED_ACCOUNT_KEYS:
+                    record.pop(key, None)
+        return data
 
     def _get_next_account_number(self) -> int:
         """Get next account number."""
@@ -3649,7 +3553,7 @@ class ClaudeAccountSwitcher:
         slot: int | None = None,
         assume_yes: bool = False,
         alias: str | None = None,
-    ) -> str | None:
+    ) -> None:
         """Add current account to managed accounts.
 
         Args:
@@ -3661,10 +3565,6 @@ class ClaudeAccountSwitcher:
                   confirmation UI, e.g. the TUI, confirm before calling).
             alias: Optional short display alias to set on this account.
                   When omitted, an existing alias on the slot is preserved.
-
-        Returns:
-            The slot number filled, as a string. ``None`` if a prompt was
-            declined or interrupted.
         """
         self._refuse_session_shell()
         self._setup_directories()
@@ -3879,10 +3779,6 @@ class ClaudeAccountSwitcher:
 
         # Update sequence.json
         data = self._get_sequence_data()
-        prior_pool = (data.get("accounts", {}).get(account_num) or {})
-        carried_pool = {
-            k: prior_pool[k] for k in ("poolAccountId", "poolOwned", "poolShared") if k in prior_pool
-        } if prior_pool.get("email") == current_email else {}
         data["accounts"][account_num] = {
             "email": current_email,
             "uuid": account_uuid,
@@ -3890,7 +3786,6 @@ class ClaudeAccountSwitcher:
             "organizationName": organization_name,
             "added": get_timestamp(),
         }
-        data["accounts"][account_num].update(carried_pool)
         carried_alias = alias if alias is not None else existing_alias
         if carried_alias:
             data["accounts"][account_num]["alias"] = carried_alias
@@ -3906,7 +3801,6 @@ class ClaudeAccountSwitcher:
         if migrate_from:
             print(f"{dimmed(f'Moved from slot {migrate_from} → {slot}')}")
         print(f"{accent('Added')} Account {account_num}: {current_email} {muted(f'[{tag}]')}")
-        return account_num
 
     def add_account_from_token(
         self,
@@ -4116,13 +4010,11 @@ class ClaudeAccountSwitcher:
             f"{muted('[personal]')} {muted(f'(from {source_label})')}"
         )
 
-    def remove_account(self, identifier: str, assume_yes: bool = False, quiet: bool = False) -> None:
+    def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
         """Remove account from managed accounts.
 
         When ``assume_yes`` is True the confirmation prompt is skipped (used by
-        the TUI, which collects confirmation before calling). When ``quiet`` is
-        True every print/warning is skipped (used by background callers, e.g.
-        the pool sync loop, that must not print from a non-main thread).
+        the TUI, which collects confirmation before calling).
         """
         self._refuse_session_shell()
         if not self.sequence_file.exists():
@@ -4146,20 +4038,18 @@ class ClaudeAccountSwitcher:
                     if acc.get("email") == identifier
                 ]
                 if len(matches) > 1:
-                    if not quiet:
-                        print(f"Multiple accounts found for '{identifier}':")
-                        for num in matches:
-                            acc = data["accounts"][num]
-                            tag = self._get_display_tag(
-                                acc.get("email", ""),
-                                acc.get("organizationName", ""),
-                                acc.get("organizationUuid", ""),
-                            )
-                            print(f"  {num}: {identifier} {muted(f'[{tag}]')}")
+                    print(f"Multiple accounts found for '{identifier}':")
+                    for num in matches:
+                        acc = data["accounts"][num]
+                        tag = self._get_display_tag(
+                            acc.get("email", ""),
+                            acc.get("organizationName", ""),
+                            acc.get("organizationUuid", ""),
+                        )
+                        print(f"  {num}: {identifier} {muted(f'[{tag}]')}")
                     choice = input("Enter account number to remove: ").strip()
                     if not choice.isdigit() or choice not in matches:
-                        if not quiet:
-                            print(dimmed("Cancelled"))
+                        print(dimmed("Cancelled"))
                         return
                     identifier = choice
 
@@ -4182,7 +4072,7 @@ class ClaudeAccountSwitcher:
         # _delete_account_files re-checks as a safety net for all paths.
         self._ensure_no_live_session(account_num, email, "--remove-account")
 
-        if str(active_account) == account_num and not quiet:
+        if str(active_account) == account_num:
             warning(f"Warning: Account-{account_num} ({email}) is currently active")
 
         if not assume_yes:
@@ -4191,8 +4081,7 @@ class ClaudeAccountSwitcher:
                 f"Account-{account_num} ({email})? [y/N] "
             )
             if confirm.lower() != "y":
-                if not quiet:
-                    print(dimmed("Cancelled"))
+                print(dimmed("Cancelled"))
                 return
 
         # Remove backup files
@@ -4205,8 +4094,7 @@ class ClaudeAccountSwitcher:
 
         self._write_json(self.sequence_file, data)
         self._logger.info(f"Removed account {account_num}: {email}")
-        if not quiet:
-            print(f"{accent('Removed')} Account-{account_num} ({email})")
+        print(f"{accent('Removed')} Account-{account_num} ({email})")
 
         self._prune_mappings(email, account_info.get("organizationUuid", ""))
 
@@ -5374,7 +5262,6 @@ class ClaudeAccountSwitcher:
         """
         now = self._usage_store.clock()
         threshold, models = self._poll_policy_inputs()
-        rules = self.account_rules()
         plans: dict[str, tuple[float | None, float | None]] = {}
         for num, rec in records.items():
             if rec.sentinel is not None or rec.error is not None:
@@ -5386,10 +5273,7 @@ class ClaudeAccountSwitcher:
                 prev_usage=before.last_good if before else None,
                 new_usage=rec.usage,
                 is_active=bool(info_by_num[num][4]),
-                # Urgent mode near whichever of the slot's limits comes first.
-                threshold=resolve_rule(
-                    rules.get(str(num), AccountRule()), rec.usage, now
-                ).leave_at(threshold),
+                threshold=threshold,
                 models=models,
                 recent_429=recent_429,
                 now=now,
@@ -5438,9 +5322,9 @@ class ClaudeAccountSwitcher:
         json_output: bool,
         warnings: list[str],
     ) -> None:
-        """One-shot typo guard for --model on the manual strategies.
+        """One-shot guard for --model on the manual strategies.
 
-        A configured name that no account reports gates nothing while looking
+        A configured model that no account reports gates nothing while looking
         active. Only claimed when every account's usage is readable (an
         unreadable account could be the one carrying the window)."""
         wanted = {m.lower(): m for m in models if m.lower() != "all"}
@@ -5458,8 +5342,7 @@ class ClaudeAccountSwitcher:
         if not missing:
             return
         msg = (
-            f"model(s) {', '.join(missing)} match no account's usage windows "
-            "(typo?)"
+            f"model(s) {', '.join(missing)} match no account's usage windows"
         )
         if json_output:
             warnings.append(msg)
@@ -5510,84 +5393,42 @@ class ClaudeAccountSwitcher:
 
         if usage is None:
             usage = self._usage_by_account()
-        # Headroom on the capped scale (rules.py): a slot at its hard limit
-        # reads as 0 here, exactly like one at the provider's limit. A
-        # pace-bound limit is resolved against this usage first.
-        now = self._usage_store.clock()
-        rules = {
-            num: resolve_rule(rule, usage.get(num), now)
-            for num, rule in self.account_rules().items()
-        }
-
-        def rule_of(num: str) -> AccountRule:
-            return rules.get(str(num), AccountRule())
-
-        current_headroom = cap_headroom(
-            oauth.account_headroom(usage.get(str(current_num)), models),
-            rule_of(str(current_num)),
-        )
+        current_headroom = oauth.account_headroom(usage.get(str(current_num)), models)
         if current_headroom is None:
             # Can't measure where the user is → can't prove any target is
             # better. Stay rather than risk moving onto a worse account.
             return None, "current-unavailable"
 
-        strategy = self.routing_strategy()
-        if strategy in ("smart", "consume-first"):
-            # The same pick every surface stars (recommend.py), so "Switch to
-            # best → ★ X" lands on X. Nothing landable falls through to the
-            # headroom logic below, which tells exhausted from unknown.
-            pick = recommend.best(
-                {
-                    num: (usage.get(num), rule_of(num))
-                    for num in [*others, str(current_num)]
-                },
-                models,
-                now,
-                strategy=strategy,
-                threshold=self._poll_policy_inputs()[0],
-            )
-            if pick is not None:
-                return (None, "stay") if pick[0] == str(current_num) else (pick[0], "")
-
         scored = [
-            (cap_headroom(oauth.account_headroom(usage.get(num), models), rule_of(num)), num)
-            for num in others
+            (oauth.account_headroom(usage.get(num), models), num) for num in others
         ]
         known = [(h, num) for h, num in scored if h is not None]
+
+        # The same pick every surface stars (recommend.py), so "Switch to
+        # best → ★ X" lands on X. Nothing landable falls through to the
+        # headroom logic below, which tells exhausted from unknown.
+        pick = recommend.best(
+            {num: usage.get(num) for num in [*others, str(current_num)]},
+            models,
+            self._usage_store.clock(),
+            threshold=self._poll_policy_inputs()[0],
+        )
+        if pick is not None and pick[0] != str(current_num):
+            return pick[0], ""
         if not known:
             return None, "no-comparison"
+        if pick is not None:
+            # Staying is the pick; claim it only when every candidate was
+            # measured.
+            if len(known) < len(scored):
+                return None, "incomplete-comparison"
+            return None, "stay"
 
-        # Priority first (1 is most preferred), then most headroom — the same
-        # order the auto engine ranks in. min() keeps the first minimal
-        # element; `known` preserves rotation order, so ties resolve to the
-        # earliest slot. "Healthy" = below the slot's own swap limit: a
-        # more-preferred account is only worth returning to while it is.
-        threshold, _ = self._poll_policy_inputs()
-
-        def healthy(h: float, num: str) -> bool:
-            return h > 0 and (100.0 - h) < effective_threshold(rule_of(num), threshold)
-
-        usable = sorted(
-            [(h, num) for h, num in known if h > 0],
-            key=lambda t: (rule_of(t[1]).priority, -t[0]),
-        )
-        if usable:
-            best_headroom, best_num = usable[0]
-            best_priority = rule_of(best_num).priority
-            current_priority = rule_of(str(current_num)).priority
-            if best_priority < current_priority and healthy(best_headroom, best_num):
-                return best_num, ""  # a more-preferred account is healthy again
-            if best_priority == current_priority and best_headroom > current_headroom:
-                return best_num, ""
-            if not healthy(current_headroom, str(current_num)):
-                # Past our own swap limit (or capped): any healthy slot,
-                # most-preferred first, beats staying — and if none is
-                # healthy but we are out entirely, any slot with room does.
-                for h, num in usable:
-                    if healthy(h, num):
-                        return num, ""
-                if current_headroom <= 0:
-                    return best_num, ""
+        # max() keeps the first maximal element; `known` preserves rotation
+        # order, so ties resolve to the earliest slot.
+        best_headroom, best_num = max(known, key=lambda t: t[0])
+        if best_headroom > current_headroom:
+            return best_num, ""
 
         # Current is at least as good as every account we can measure. Stay —
         # but only claim "all exhausted" when every candidate's usage is known.
@@ -5736,9 +5577,6 @@ class ClaudeAccountSwitcher:
                     ),
                     alias=alias,
                     disabled=self._disabled_from_data(seq_data, str(num)),
-                    rules=rule_from_record(
-                        seq_data.get("accounts", {}).get(str(num))
-                    ).to_record_fields() or None,
                     login_expires_at=oauth.login_expires_at_iso(creds),
                 )
             )
@@ -5815,15 +5653,6 @@ class ClaudeAccountSwitcher:
             if str(num) == picked:
                 reason = recommend.reason(outlooks[str(num)], self._usage_store.clock())
                 print(f"     {accent('★ ' + reason)}")
-            rule = rule_from_record(seq_data.get("accounts", {}).get(str(num)))
-            if not rule.is_default:
-                # `hard pace (61%)`: the week's progress from the usage just
-                # printed, so the cap reads as the number it is right now.
-                progress = (
-                    week_progress(entries[str(num)].last_good, self._usage_store.clock())
-                    if rule.hard_pace or rule.hard_taper else None
-                )
-                print(f"     {dimmed('•')} {muted('rule: ' + rule.summary(progress=progress))}")
 
             if show_token_status:
                 for line in self._token_status_lines(accounts_info[i]):
@@ -6372,20 +6201,11 @@ class ClaudeAccountSwitcher:
                     )
                 continue
             if strategy == "next-available":
-                raw_headroom = oauth.account_headroom(usage.get(candidate), models)
-                candidate_rule = resolve_rule(
-                    self.account_rule(candidate),
-                    usage.get(candidate),
-                    self._usage_store.clock(),
-                )
-                headroom = cap_headroom(raw_headroom, candidate_rule)
+                headroom = oauth.account_headroom(usage.get(candidate), models)
                 if headroom is not None and headroom <= 0:
                     skipped_exhausted.append(candidate)
                     label = "7d"
-                    if raw_headroom is not None and raw_headroom > 0:
-                        # Only the slot's own rule binds: say so, not "7d".
-                        label = f"hard limit {candidate_rule.hard_limit:.10g}%"
-                    elif models:
+                    if models:
                         # Name what actually binds ("Fable", "7d/Fable", ...)
                         # so a config-driven skip is never mysterious.
                         at = [

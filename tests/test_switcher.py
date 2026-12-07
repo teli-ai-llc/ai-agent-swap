@@ -5748,9 +5748,9 @@ class TestUsageAwareSwitch:
 
         assert s._get_sequence_data()["activeAccountNumber"] == 3
 
-    def test_best_follows_the_smart_strategy_when_configured(self, temp_home: Path):
-        """With autoswitch.strategy=smart, the manual best pick is the quota
-        that expires first, not the most headroom."""
+    def test_best_follows_the_smart_ranking(self, temp_home: Path):
+        """The manual best pick is the quota that expires first, not the
+        most headroom."""
         from datetime import datetime, timedelta, timezone
 
         s = self._setup(temp_home)
@@ -5764,8 +5764,7 @@ class TestUsageAwareSwitch:
 
         usage = {"1": week(50, 100), "2": week(60, 8), "3": week(0, 160)}
         with patch.object(s, "_usage_by_account", return_value=usage), \
-             patch.object(s, "list_accounts"), \
-             patch.object(s, "routing_strategy", return_value="smart"):
+             patch.object(s, "list_accounts"):
             s.switch(strategy="best")
         assert s._get_sequence_data()["activeAccountNumber"] == 2
 
@@ -5966,7 +5965,7 @@ class TestUsageAwareSwitch:
         assert s._get_sequence_data()["activeAccountNumber"] == 2
 
     def test_best_noop_json_keeps_inert_model_warning(self, temp_home: Path):
-        """The typo warning must survive into the JSON payload even when
+        """The inert-model warning must survive into the JSON payload even when
         `best` decides to stay (already-best / exhausted no-ops)."""
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com")
@@ -6013,7 +6012,7 @@ class TestUsageAwareSwitch:
         with patch.object(s, "_usage_by_account", return_value=usage), \
              patch.object(s, "list_accounts"):
             s.switch(strategy="best", models=("Fable",), model_source="cli")
-        assert "typo" not in capsys.readouterr().out
+        assert "match no account" not in capsys.readouterr().out
 
     def test_best_with_models_folds_scoped_into_the_comparison(
         self, temp_home: Path, capsys

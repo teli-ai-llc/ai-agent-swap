@@ -18,7 +18,6 @@ from pathlib import Path
 import pytest
 
 from claude_swap import menubar
-from claude_swap.rules import AccountRule
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.switcher import USAGE_API_KEY
 
@@ -477,7 +476,6 @@ class _FakeAcct:
         self.usage = usage
         self.alias = alias
         self.disabled = disabled
-        self.rule = AccountRule()
         self.kind = "oauth"
         self.switchable = True
 
@@ -669,7 +667,7 @@ def test_best_switch_label_names_target_and_reason():
     assert "already on" in menubar.best_switch_label({**pick, "active": True})
 
 
-def test_adapt_snapshot_picks_the_most_perishable_quota_under_smart():
+def test_adapt_snapshot_picks_the_most_perishable_quota():
     soon = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 60.0, "resets_at": _iso(8 * 3600)}}
     later = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 0.0, "resets_at": _iso(6 * 86400)}}
     snap = _FakeSnap([
@@ -677,7 +675,5 @@ def test_adapt_snapshot_picks_the_most_perishable_quota_under_smart():
         _FakeAcct("2", "b@x.com", False, _FakeEntry(last_good=soon)),
     ])
     with patch("claude_swap.menubar.time.time", return_value=_NOW):
-        smart = menubar._adapt_snapshot(snap, "smart")
-        best = menubar._adapt_snapshot(snap, "best")
-    assert smart["best_pick"]["number"] == "2"
-    assert best["best_pick"]["number"] == "1"
+        adapted = menubar._adapt_snapshot(snap)
+    assert adapted["best_pick"]["number"] == "2"

@@ -22,11 +22,14 @@ from pathlib import Path
 
 from claude_swap.exceptions import ConfigError
 from claude_swap.fsutil import replace_with_retry
+from claude_swap.oauth import PRIMARY_MODEL
 
 SETTINGS_SCHEMA_VERSION = 1
 SETTINGS_FILENAME = "settings.json"
 
 _logger = logging.getLogger("claude-swap")
+
+MODEL_CHOICES = ("all", "fable")
 
 
 @dataclass(frozen=True)
@@ -37,27 +40,22 @@ class AutoSwitchSettings:
     highest of it and each configured model's weekly one, see ``model``):
     at or above it the engine looks for a better account. 90 rather than 95
     leaves margin for the macOS ~30s Keychain pickup tail and for heavy
-    subagent turns burning past the mark before a swap lands. A proactive
-    candidate must itself sit below the threshold (never land somewhere that
-    re-triggers next tick) and beat the active account's utilization by at
-    least ``hysteresis_pct``, so two accounts hovering at the line never
-    ping-pong while a strictly better account is always taken.
+    subagent turns burning past the mark before a swap lands. A candidate
+    must itself sit below the threshold (never land somewhere that
+    re-triggers next tick).
     """
 
     threshold: float = 90.0
     interval_seconds: float = 60.0
     cooldown_seconds: float = 300.0
-    hysteresis_pct: float = 10.0
-    strategy: str = "best"  # "best" (most headroom), "consume-first" (soonest weekly reset) or "smart" (most perishable quota)
     include_api_key_accounts: bool = False
     unhealthy_ticks: int = 3
-    # Comma-separated model display name(s) (e.g. "Fable" or "Fable,Opus"),
-    # or "all" for every scoped window an account reports. Each named model's
-    # per-model weekly limit is folded into the binding window, so the engine
+    # Which per-model weekly limits are folded into the binding window
+    # besides the account-wide 7-day one: "fable" (the Fable window) or
+    # "all" (every per-model window an account reports), so the engine
     # switches off an account whose model quota is exhausted even while its
-    # 7-day window still has headroom. None = the account-wide 7-day window only
-    # (default).
-    model: str | None = None
+    # 7-day window still has headroom. See ``counted_models``.
+    model: str = "all"
     # Consecutive server-confirmed invalid_grant answers before a slot's
     # refresh-token lineage is treated as dead (quarantined, "re-login
     # needed"). 1 = quarantine on the first (the historical behaviour). A
@@ -75,32 +73,11 @@ class UiSettings:
     ``theme`` selects the TUI/CLI color theme; ``auto`` follows terminal-
     background detection. ``auto_live`` makes the TUI's auto-switch view open
     live (switching) instead of dry-run — the view sets it once the user has
-    confirmed going live, so a reopen keeps that choice. ``inactive_cards``
-    picks how the dashboard draws accounts other than the active login:
-    ``full`` (every window as a bar with its reset time, same as the active
-    card) or ``mini`` (one line of percentages).
+    confirmed going live, so a reopen keeps that choice.
     """
 
     theme: str = "auto"
     auto_live: bool = False
-    inactive_cards: str = "full"
-
-
-@dataclass(frozen=True)
-class PoolSettings:
-    """Team pool connection (``pool`` section).
-
-    ``url`` and ``anon_key`` identify the Supabase project; both come from the
-    admin. ``poll_interval_seconds`` paces ``run_pass_quietly`` on every
-    surface that calls it. ``enabled`` false keeps a stored session but stops
-    every pass, the quick way to take a machine out of the pool without
-    logging out.
-    """
-
-    url: str | None = None
-    anon_key: str | None = None
-    poll_interval_seconds: float = 30.0
-    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -110,7 +87,7 @@ class T3Settings:
     interval_seconds: float = 60.0
 
 
-_SECTION_DEFAULT_SOURCES = {"autoswitch": AutoSwitchSettings, "ui": UiSettings, "pool": PoolSettings, "t3": T3Settings}
+_SECTION_DEFAULT_SOURCES = {"autoswitch": AutoSwitchSettings, "ui": UiSettings, "t3": T3Settings}
 
 
 @dataclass(frozen=True)
@@ -158,15 +135,6 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="Minimum seconds between proactive switches",
         ),
         SettingSpec(
-            "autoswitch", "hysteresisPct", "hysteresis_pct", "float", 0.0, 50.0,
-            help="A target must beat the active account by this many pct",
-        ),
-        SettingSpec(
-            "autoswitch", "strategy", "strategy", "choice",
-            choices=("best", "consume-first", "smart"),
-            help="How auto-switch picks the target account",
-        ),
-        SettingSpec(
             "autoswitch", "includeApiKeyAccounts", "include_api_key_accounts", "bool",
             help="Allow rotating onto managed API-key accounts (bill per token)",
         ),
@@ -175,8 +143,8 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="Consecutive failed polls before an account is unhealthy",
         ),
         SettingSpec(
-            "autoswitch", "model", "model", "string",
-            help="Also switch on these models' weekly limits (e.g. Fable, Fable,Opus, or all)",
+            "autoswitch", "model", "model", "choice", choices=MODEL_CHOICES,
+            help="Weekly limits that count besides 7d: fable (the Fable one) or all (every model's)",
         ),
         SettingSpec(
             "autoswitch", "deadTokenStrikes", "dead_token_strikes", "int", 1, 10,
@@ -189,26 +157,6 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "ui", "autoLive", "auto_live", "bool",
             help="TUI auto-switch view opens live (switching) instead of dry-run",
-        ),
-        SettingSpec(
-            "ui", "inactiveCards", "inactive_cards", "choice", choices=("full", "mini"),
-            help="Dashboard rows for non-active accounts: full cards or one-line minis",
-        ),
-        SettingSpec(
-            "pool", "url", "url", "string",
-            help="Team pool: the Supabase project URL (https://<ref>.supabase.co)",
-        ),
-        SettingSpec(
-            "pool", "anonKey", "anon_key", "string",
-            help="Team pool: the Supabase anon (publishable) key",
-        ),
-        SettingSpec(
-            "pool", "pollIntervalSeconds", "poll_interval_seconds", "float", 10.0, 3600.0,
-            help="Team pool: seconds between sync passes",
-        ),
-        SettingSpec(
-            "pool", "enabled", "enabled", "bool",
-            help="Team pool: run sync passes (false pauses the pool without logging out)",
         ),
         SettingSpec("t3", "autoSync", "auto_sync", "bool",
                     help="Automatically add/remove cswap accounts in T3's provider list"),
@@ -230,18 +178,21 @@ def settings_path(backup_root: Path) -> Path:
     return backup_root / SETTINGS_FILENAME
 
 
-def parse_model_names(value: str | None) -> tuple[str, ...]:
-    """Split a comma-separated model list, trimmed and case-insensitively
-    deduped (first spelling wins). Shared by the auto engine and the manual
-    switch strategies so both read ``autoswitch.model`` identically."""
-    if not value:
-        return ()
-    seen: dict[str, str] = {}
-    for part in value.split(","):
-        name = part.strip()
-        if name and name.lower() not in seen:
-            seen[name.lower()] = name
-    return tuple(seen.values())
+def model_choice(value: object) -> str:
+    """What an ``autoswitch.model`` or ``--model`` value means: ``fable``
+    when it is exactly that word (any case), else ``all`` — so an empty
+    value, or a list an older version stored (``Fable,Opus``), reads as
+    ``all``."""
+    return "fable" if isinstance(value, str) and value.strip().lower() == "fable" else "all"
+
+
+def counted_models(value: object) -> tuple[str, ...]:
+    """The per-model weekly windows that count for ``value`` (see
+    ``model_choice``), as ``oauth.relevant_windows`` takes them: the Fable
+    window, or every per-model window (``all``). The 5h/7d windows always
+    count. The single answer the auto engine and the manual usage-aware
+    switch strategies both use."""
+    return (PRIMARY_MODEL,) if model_choice(value) == "fable" else ("all",)
 
 
 def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
@@ -262,18 +213,8 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
             kwargs[spec.field] = int(clamped) if spec.kind == "int" else clamped
         elif spec.kind == "bool":
             kwargs[spec.field] = bool(value)
-        elif spec.kind == "string":
-            # A non-empty string keeps as-is; anything else reverts to default
-            # (None) so a null/garbage settings.json value disables the filter.
-            kwargs[spec.field] = value if isinstance(value, str) and value else spec.default
-        else:  # choice
-            if value not in spec.choices:
-                _logger.warning(
-                    "settings.json: unsupported %s %r; using %r",
-                    spec.dotted, value, spec.default,
-                )
-                value = spec.default
-            kwargs[spec.field] = value
+        else:  # choice: autoswitch.model, read leniently (``model_choice``)
+            kwargs[spec.field] = model_choice(value)
     return AutoSwitchSettings(**kwargs)
 
 
@@ -334,32 +275,6 @@ def load_ui_settings(backup_root: Path) -> UiSettings:
             continue
         kwargs[spec.field] = value
     return UiSettings(**kwargs)
-
-
-def load_pool_settings(backup_root: Path) -> PoolSettings:
-    """Load the pool section; per key, a bad value falls back to the default."""
-    raw = _read_raw(settings_path(backup_root))
-    section = raw.get("pool")
-    if not isinstance(section, dict):
-        return PoolSettings()
-    kwargs = {}
-    for spec in SETTING_SPECS.values():
-        if spec.section != "pool" or spec.json_key not in section:
-            continue
-        value = section[spec.json_key]
-        if spec.kind == "string":
-            if isinstance(value, str) and value.strip():
-                text = value.strip()
-                kwargs[spec.field] = text.rstrip("/") if spec.json_key == "url" else text
-            continue
-        if spec.kind == "bool":
-            if isinstance(value, bool):
-                kwargs[spec.field] = value
-            continue
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            continue
-        kwargs[spec.field] = float(min(max(value, spec.lo), spec.hi))
-    return PoolSettings(**kwargs)
 
 
 def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
@@ -425,11 +340,12 @@ def parse_setting_value(spec: SettingSpec, raw_value: str):
             )
         return parsed
     if spec.kind == "choice":
-        if raw_value not in spec.choices:
+        value = raw_value.strip().lower() if spec.field == "model" else raw_value
+        if value not in spec.choices:
             raise ConfigError(
                 f"{spec.dotted} must be one of: {', '.join(spec.choices)}"
             )
-        return raw_value
+        return value
     if spec.kind == "string":
         value = raw_value.strip()
         if not value:
@@ -541,7 +457,6 @@ def effective_settings(backup_root: Path) -> list[tuple[SettingSpec, object, boo
     loaded = {
         "autoswitch": load_settings(backup_root),
         "ui": load_ui_settings(backup_root),
-        "pool": load_pool_settings(backup_root),
         "t3": load_t3_settings(backup_root),
     }
     rows = []
@@ -561,7 +476,6 @@ def merged_with_cli(settings: AutoSwitchSettings, args) -> AutoSwitchSettings:
         ("cooldown", "cooldown_seconds"),
         ("include_api_key_accounts", "include_api_key_accounts"),
         ("model", "model"),
-        ("strategy", "strategy"),
     ):
         value = getattr(args, attr, None)
         if value is not None:

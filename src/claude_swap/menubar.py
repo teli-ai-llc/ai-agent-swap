@@ -92,7 +92,7 @@ class MenuBarSettings:
     """User-configurable menu bar display behavior, persisted as JSON.
 
     Only display preferences and the auto-switch on/off toggle live here.
-    Auto-switch *policy* (threshold, cooldown, hysteresis, …) is core config,
+    Auto-switch *policy* (threshold, cooldown, …) is core config,
     read/written through ``claude_swap.settings`` (the ``autoswitch.*`` keys),
     so the CLI and the menu bar share one source of truth.
     """
@@ -429,7 +429,6 @@ EMPTY_SNAPSHOT: dict = {
 
 def _adapt_snapshot(
     snap,
-    strategy: str = "best",
     models: tuple[str, ...] = (),
     threshold: float | None = None,
 ) -> dict:
@@ -456,11 +455,11 @@ def _adapt_snapshot(
         )
         if acc.is_active:
             active_email, active_usage, active_alias = acc.email, display, acc.alias
-    # The ★ best pick (recommend.py): the account the configured strategy
-    # would choose, with its one-line reason.
+    # The ★ best pick (recommend.py): the account auto-switch would choose,
+    # with its one-line reason.
     now = time.time()
     picked, outlooks = recommend.snapshot_pick(
-        snap.accounts, models, now, strategy, threshold
+        snap.accounts, models, now, threshold
     )
     pick = None
     if picked is not None:
@@ -589,7 +588,7 @@ def run(switcher) -> int:
     )
 
     from claude_swap.autoswitch import AutoSwitchEngine
-    from claude_swap.settings import load_settings, parse_model_names, set_setting
+    from claude_swap.settings import counted_models, load_settings, set_setting
     from claude_swap.snapshot_source import SnapshotSource
 
     settings_path = switcher.backup_dir / "menubar_settings.json"
@@ -641,8 +640,8 @@ def run(switcher) -> int:
             # Lock-free handoff: worker only rebinds plain attributes (atomic in
             # CPython); the main-thread sync tick reads them. While the engine
             # runs it already paces all fetching, so the display reads store-only.
-            from claude_swap.pool.sync import run_pass_quietly
-            run_pass_quietly(self.switcher)
+            from claude_swap.t3_sync import run_auto_sync_quietly
+            run_auto_sync_quietly(self.switcher)
             try:
                 try:
                     raw = self._snapshot_source.take(
@@ -774,14 +773,14 @@ def run(switcher) -> int:
             except Exception:
                 return 0
 
-        def _routing(self) -> tuple[str, tuple[str, ...], float | None]:
-            """The auto-switch strategy, models and threshold the ★ best
-            pick ranks by (re-read each refresh, so config changes apply)."""
+        def _routing(self) -> tuple[tuple[str, ...], float | None]:
+            """The auto-switch models and threshold the ★ best pick ranks
+            by (re-read each refresh, so config changes apply)."""
             try:
                 loaded = load_settings(self.switcher.backup_dir)
-                return loaded.strategy, parse_model_names(loaded.model), loaded.threshold
+                return counted_models(loaded.model), loaded.threshold
             except Exception:
-                return "best", (), None
+                return counted_models(None), None
 
         # ---- menu construction -----------------------------------------------
         def rebuild_menu(self):

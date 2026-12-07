@@ -9,12 +9,14 @@ consume the same stream.
 
 Policy in one paragraph: when the active account's *binding window* (the
 higher of its 5h/7d utilization) crosses ``settings.threshold``, switch to
-the candidate with the most headroom — proactively, so the old account is
-still valid while a running Claude Code picks the new one up (this is what
-makes the macOS ~30s Keychain cache latency harmless). Candidates must sit
-``hysteresis_pct`` below the threshold so two accounts hovering at the line
-never ping-pong, and a ``cooldown_seconds`` floor bounds the switch rate
-(bypassed only when the active account is hard at its limit). Before
+the candidate whose remaining weekly quota would otherwise expire first (the
+``smart`` ranking, recommend.py) — proactively, so the old account is still
+valid while a running Claude Code picks the new one up (this is what makes
+the macOS ~30s Keychain cache latency harmless). Below the threshold it
+moves only to clearly more perishable quota. Candidates must sit below the
+threshold so two accounts hovering at the line never ping-pong, and a
+``cooldown_seconds`` floor bounds the switch rate (bypassed only when the
+active account is hard at its limit). Before
 activation the target's token is *freshened* (refreshed if it expires within
 10 minutes — twice Claude Code's refresh buffer, so a running Claude Code's
 under-lock re-read sees a fresh token and aborts its own refresh); a target
@@ -51,13 +53,7 @@ from claude_swap.poll_policy import (
     RESET_SLACK_S,
     binding_pct,
 )
-from claude_swap.rules import (
-    AccountRule,
-    cap_headroom,
-    effective_threshold,
-    resolve_rule,
-)
-from claude_swap.settings import AutoSwitchSettings, atomic_write_json, parse_model_names
+from claude_swap.settings import AutoSwitchSettings, atomic_write_json, counted_models
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import (
     due_candidate,
@@ -118,9 +114,9 @@ IDLE_HOLD_MAX_S = 30 * 60.0
 # sooner than the account we are leaving. Five minutes is comfortably longer
 # than one poll cycle, so two accounts whose windows roll over close together
 # cannot trade places on measurement jitter — the reverse move never clears
-# the margin. The percentage-point hysteresis is unmeetable in this state by
+# the margin. A percentage-point margin is unmeetable in this state by
 # construction (everything is within a few points of its limit), which is why
-# it needs its own unit rather than a reused one.
+# it needs its own unit.
 RECOVERY_HYSTERESIS_S = 300.0
 
 # Horizon past which a sooner reset stops being worth real headroom. The escape
@@ -160,10 +156,10 @@ HORIZON_HEADROOM_RATIO = 2.0
 SPENT_HEADROOM_PCT = 3.0
 
 # Triggers that move a healthy account (cooldown and the no-return bar
-# apply), and the below-threshold subset that only fires for an opted-in
-# strategy: consume-first (soonest weekly reset) and smart (recommend.py).
-_OPPORTUNISTIC_TRIGGERS = ("consume-first", "smart")
-_PROACTIVE_TRIGGERS = ("proactive", *_OPPORTUNISTIC_TRIGGERS, "priority")
+# apply), and the below-threshold subset: smart (recommend.py) moving to
+# clearly more perishable quota.
+_OPPORTUNISTIC_TRIGGERS = ("smart",)
+_PROACTIVE_TRIGGERS = ("proactive", *_OPPORTUNISTIC_TRIGGERS)
 
 
 def _recovery_is_useful(
@@ -264,7 +260,7 @@ def _recovery_is_useful(
 # by every surface. The engine escalates to a full candidate refresh only
 # when a switch could actually be near: active utilization within
 # ESCALATION_MARGIN_PCT of the threshold, or active usage unknown (failover
-# needs fresh candidate data). The consume-first trigger can fire outside
+# needs fresh candidate data). The smart trigger can fire outside
 # that escalation band; there it decides provisionally on the stored
 # snapshot and escalates at commit time, when a switch would actually fire
 # (the two-phase commit in _tick_inner).
@@ -378,9 +374,7 @@ class PollEvent(AutoSwitchEvent):
 @dataclass(frozen=True)
 class SwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "switch"
-    # "proactive" | "at-limit" | "hard-limit" | "failover" | "consume-first" | "smart"
-    # | "priority" (return to a more-preferred account; see rules.py)
-    trigger: str
+    trigger: str  # "proactive" | "at-limit" | "failover" | "smart"
     from_ref: dict | None
     to_ref: dict | None
     warnings: list[str] = field(default_factory=list)
@@ -553,28 +547,6 @@ _earliest_future_reset_ts = poll_policy.earliest_future_reset_ts
 _parse_reset_ts = poll_policy.parse_reset_ts
 
 
-def _seven_day_reset_ts(usage: dict | str | None, now: float) -> float | None:
-    """Epoch of an account's 7-day (weekly) window reset, or None if unknown
-    or already past.
-
-    The consume-first strategy ranks by this — the weekly window is the
-    perishable quota (the 5-hour one recycles too fast to be worth planning
-    around). A stale snapshot can carry a ``resets_at`` that has since
-    elapsed; treated as a real instant it would sort the *just-rolled-over*
-    account (the least perishable quota of all) as "soonest", so past ==
-    unknown. Plain ``ts <= now``: RESET_SLACK_S is poll-scheduling lag
-    tolerance, not ranking input — padding here would turn a genuinely
-    imminent reset into a false reset-unknown hold.
-    """
-    if isinstance(usage, dict):
-        window = usage.get("seven_day")
-        if isinstance(window, dict):
-            ts = _parse_reset_ts(window.get("resets_at"))
-            if ts is not None and ts > now:
-                return ts
-    return None
-
-
 def _binding_recovery_ts(
     usage: dict | str | None, models: Sequence[str], now: float
 ) -> float:
@@ -632,23 +604,6 @@ def _every_account_above_threshold(
     return all((100.0 - h) >= threshold for h in measured)
 
 
-def _every_account_above_own_threshold(
-    candidates: Sequence[str],
-    headroom: dict[str, float | None],
-    active_headroom: float | None,
-    current: str,
-    threshold_for: Callable[[str], float],
-) -> bool:
-    """:func:`_every_account_above_threshold` with each account measured
-    against its own effective threshold (per-account swap limits, rules.py)."""
-    if active_headroom is None or (100.0 - active_headroom) < threshold_for(current):
-        return False
-    measured = [(n, headroom.get(n)) for n in candidates if headroom.get(n) is not None]
-    if not measured:
-        return False
-    return all((100.0 - h) >= threshold_for(n) for n, h in measured)
-
-
 def _ref(number: str, email: str) -> dict:
     return {"number": int(number), "email": email}
 
@@ -687,11 +642,11 @@ class AutoSwitchEngine:
         self.switcher = switcher
         self.settings = settings
         # Model(s) whose per-model weekly limit also binds the switch decision
-        # (empty = account-wide 5h/7d only). ``settings.model`` is a comma-
-        # separated list ("Fable", "Opus,Sonnet", "all"); parse once here and
-        # pass everywhere usage windows are read — decisions, cadence, and
-        # reset scheduling must all see the same axes.
-        self._models = parse_model_names(settings.model)
+        # besides the account-wide 5h/7d windows (``settings.model``: fable
+        # or all, see ``counted_models``); resolved once here and passed
+        # everywhere usage windows are read — decisions, cadence, and reset
+        # scheduling must all see the same axes.
+        self._models = counted_models(settings.model)
         # Poll plans written by the collector must key on the same threshold/
         # models the engine decides with (CLI overrides included), not on
         # whatever the settings file happens to say.
@@ -721,113 +676,10 @@ class AutoSwitchEngine:
         # ``_idle_hold_slow`` is per-tick like ``_blocked_wait_long``.
         self._idle_hold_since: float | None = None
         self._idle_hold_slow = False
-        # One-shot typo guard for ``autoswitch.model``: resolved (and possibly
+        # One-shot guard for ``autoswitch.model``: resolved (and possibly
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
         self._model_check_done = not self._models
-        # Per-tick snapshot of every slot's switching rule (rules.py) and its
-        # effective threshold on the capped-headroom scale. Re-read each tick
-        # so `cswap rule` / the TUI editor apply without restarting the loop.
-        # ``_raw_rules`` is the snapshot as stored; ``_rules`` is what it
-        # means this tick once usage is known (a pace-bound hard limit is
-        # the week's progress, see ``_resolve_rules``).
-        self._raw_rules: dict[str, AccountRule] = {}
-        self._rules: dict[str, AccountRule] = {}
-        self._thresholds: dict[str, float] = {}
-
-    # -- per-account rules ----------------------------------------------------
-
-    def _load_rules(self) -> None:
-        try:
-            self._raw_rules = self.switcher.account_rules()
-        except Exception:  # a torn sequence read must not kill the loop
-            self._raw_rules = {}
-        self._rules = dict(self._raw_rules)
-        self._map_thresholds()
-
-    def _map_thresholds(self) -> None:
-        threshold = self.settings.threshold
-        self._thresholds = {
-            num: effective_threshold(rule, threshold)
-            for num, rule in self._rules.items()
-        }
-
-    def _resolve_rules(self, usage: dict[str, dict | str | None]) -> None:
-        """Pin every pace-bound rule to the number it means at this tick
-        (``rules.resolve_rule``) now that usage is known, and re-map the
-        thresholds onto the resolved caps. Always from the stored snapshot,
-        so a later call in the same tick with fuller usage (the escalation
-        fetch) resolves a slot the first call had no data for. A no-op for
-        a fleet without pace-bound rules."""
-        raw = getattr(self, "_raw_rules", {})
-        if not any(rule.hard_pace or rule.hard_taper for rule in raw.values()):
-            return
-        now = self.clock()
-        self._rules = {
-            num: resolve_rule(rule, usage.get(num), now) for num, rule in raw.items()
-        }
-        self._map_thresholds()
-
-    def _rule_for(self, num: str) -> AccountRule:
-        # getattr: the pure predicates below are also driven directly by
-        # tests on engine objects built without __init__.
-        return getattr(self, "_rules", {}).get(str(num), AccountRule())
-
-    def _threshold_for(
-        self, num: str, settings: AutoSwitchSettings | None = None
-    ) -> float:
-        """Effective threshold for one slot, on the same scale as the
-        (capped) headroom the engine decides with. ``settings`` is the
-        tick-snapshotted copy a pure predicate was handed, when it has one."""
-        fallback = (settings or self.settings).threshold
-        return getattr(self, "_thresholds", {}).get(str(num), fallback)
-
-    def _capped_headroom_by_account(
-        self, usage: dict[str, dict | str | None]
-    ) -> dict[str, float | None]:
-        self._resolve_rules(usage)
-        return {
-            num: cap_headroom(h, self._rule_for(num))
-            for num, h in _headroom_by_account(usage, self._models).items()
-        }
-
-    def _below_threshold_detail(
-        self, current: str, usage: dict[str, dict | str | None]
-    ) -> str:
-        """``"40% < 90%"`` in the raw numbers the user sees (never the capped
-        scale), naming the hard limit when that is what binds first."""
-        value = usage.get(current)
-        raw = binding_pct(value if isinstance(value, dict) else None, self._models)
-        if raw is None:
-            return ""
-        rule = self._rule_for(current)
-        swap = rule.swap_for(self.settings.threshold)
-        if rule.hard_limit <= swap:
-            return f"{pct_label(raw)}% < {pct_label(rule.hard_limit)}% hard limit"
-        return f"{pct_label(raw)}% < {pct_label(swap)}%"
-
-    def _healthy_higher_priority(
-        self,
-        current: str,
-        quarantined: set[str],
-        headroom: dict[str, float | None],
-    ) -> bool:
-        """Is a more-preferred account (lower priority number) healthy again —
-        readable usage, room left, below its own swap limit, in rotation?"""
-        mine = self._rule_for(current).priority
-        for num in self.switcher.switchable_account_numbers():
-            if num == current or num in quarantined:
-                continue
-            if self._rule_for(num).priority >= mine:
-                continue
-            if self.switcher.account_kind_for(num) == "api_key":
-                continue
-            h = headroom.get(num)
-            if h is None or h <= 0:
-                continue
-            if (100.0 - h) < self._threshold_for(num):
-                return True
-        return False
 
     # -- state file ---------------------------------------------------------
 
@@ -1043,7 +895,6 @@ class AutoSwitchEngine:
         self._blocked_wait_long = False
         self._idle_hold_slow = False
         settings = self.settings
-        self._load_rules()
         state = self._read_state()
         if not self.dry_run:
             # Dry-run must not write anything, so recovered quarantines are
@@ -1126,43 +977,15 @@ class AutoSwitchEngine:
         if active_headroom is not None:
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
-            # Capped scale (rules.cap_headroom): a slot's hard limit reads as
-            # headroom 0 and its own swap limit as its effective threshold, so
-            # the default rule is byte-for-byte the old arithmetic.
             utilization = 100.0 - active_headroom
-            if utilization < self._threshold_for(current):
-                if self._healthy_higher_priority(current, quarantined, headroom):
-                    # A more-preferred account is healthy again: return to
-                    # it. Proactive family — cooldown and the no-return bar
-                    # apply — but ranked by priority, not headroom margin.
-                    trigger = "priority"
-                elif settings.strategy not in _OPPORTUNISTIC_TRIGGERS:
-                    self._emit(
-                        NoSwitchEvent(
-                            reason="below-threshold",
-                            # Both sides through pct_label: .0f utilization could
-                            # display an impossible "100% < 99.9%".
-                            detail=self._below_threshold_detail(current, usage),
-                        )
-                    )
-                    return TickOutcome.NO_ACTION
-                else:
-                    # consume-first: below the threshold we still proactively
-                    # move to whichever account's weekly window resets soonest,
-                    # to burn the most-perishable quota first. Candidate
-                    # selection decides whether a sooner-resetting account
-                    # with room actually exists. `smart` is the same shape,
-                    # moving to clearly more perishable quota (recommend.py).
-                    trigger = settings.strategy
-            elif active_headroom <= 0:
-                # At its limit — the provider's, or the slot's own hard limit
-                # (rules.py). Both are escapes, not proactive moves; the name
-                # says which so the log never claims a 50% account "hit 100%".
-                value = usage.get(current)
-                raw = binding_pct(value if isinstance(value, dict) else None, self._models)
-                trigger = "hard-limit" if raw is not None and raw < 100.0 else "at-limit"
+            if utilization < settings.threshold:
+                # Below the threshold we still proactively move to clearly
+                # more perishable quota (recommend.py), so weekly quota that
+                # would expire unused is spent first. Candidate selection
+                # decides whether such an account exists.
+                trigger = "smart"
             else:
-                trigger = "proactive"
+                trigger = "at-limit" if active_headroom <= 0 else "proactive"
         else:
             if usage.get(current) == USAGE_TOKEN_EXPIRED:
                 # Expired and the refresh could not complete this pass (lock
@@ -1242,17 +1065,19 @@ class AutoSwitchEngine:
             and active_headroom is not None
         ):
             # Healthy below-threshold account with no OAuth peer to compare
-            # against — the same state `best` reports as below-threshold
-            # NO_ACTION before ever reaching candidate selection. API-key
-            # candidates don't change the outcome: they have no weekly window
-            # to consume, so a consume-first nudge never targets them. Keep
-            # the exit-code contract identical across strategies: cron
-            # wrappers keying on BLOCKED must not see false "blocked" from
-            # the flag alone.
+            # against. API-key candidates don't change the outcome: they have
+            # no weekly window to spend, so a below-threshold smart move never
+            # targets them. Cron wrappers keying on BLOCKED must not see a
+            # false "blocked" here.
             self._emit(
                 NoSwitchEvent(
                     reason="below-threshold",
-                    detail=self._below_threshold_detail(current, usage),
+                    # Both sides through pct_label: .0f utilization could
+                    # display an impossible "100% < 99.9%".
+                    detail=(
+                        f"{pct_label(100.0 - active_headroom)}% < "
+                        f"{pct_label(settings.threshold)}%"
+                    ),
                 )
             )
             return TickOutcome.NO_ACTION
@@ -1262,9 +1087,6 @@ class AutoSwitchEngine:
             self._blocked_wait_long = True
             self._emit(NoSwitchEvent(reason="no-candidates"))
             return TickOutcome.BLOCKED
-
-        consume_first = settings.strategy == "consume-first"
-        smart = settings.strategy == "smart"
 
         def _rank(**kw):
             """Rank with the no-return bar, and WITHOUT it if that empties AND
@@ -1308,7 +1130,7 @@ class AutoSwitchEngine:
             Cheap: the retry runs only when the barred list came back empty,
             which is the tick that was about to do nothing anyway.
             """
-            # Recomputed per snapshot, never once per tick: the consume-first
+            # Recomputed per snapshot, never once per tick: the smart
             # two-phase commit replaces `headroom` and `active_headroom` and
             # re-ranks, and the ratio release consumes exactly those two
             # values. Computed once, the bar answered from a snapshot the
@@ -1340,10 +1162,8 @@ class AutoSwitchEngine:
             return ranked
 
         decided_now = self.clock()
-        ordered, any_known, active_reset_ts = _rank(
+        ordered, any_known = _rank(
             trigger=trigger,
-            consume_first=consume_first,
-            smart=smart,
             oauth_candidates=oauth_candidates,
             usage=usage,
             headroom=headroom,
@@ -1355,7 +1175,7 @@ class AutoSwitchEngine:
 
         if trigger in _OPPORTUNISTIC_TRIGGERS and ordered:
             # Two-phase commit: the provisional pick may have ridden a
-            # snapshot up to CANDIDATE_MAX_INTERVAL_S stale — consume-first
+            # snapshot up to CANDIDATE_MAX_INTERVAL_S stale — smart
             # decides below the threshold, where the collector only escalates
             # inside the ESCALATION_MARGIN_PCT band (flat-traffic invariant).
             # A switch is imminent, so spend the fetches now and re-decide on
@@ -1369,13 +1189,11 @@ class AutoSwitchEngine:
                 fetch={current, *candidates}
             )
             usage = {num: entry.decision_value() for num, entry in entries.items()}
-            headroom = self._capped_headroom_by_account(usage)
+            headroom = _headroom_by_account(usage, self._models)
             active_headroom = headroom.get(current)
             decided_now = self.clock()
-            ordered, any_known, active_reset_ts = _rank(
+            ordered, any_known = _rank(
                 trigger=trigger,
-                consume_first=consume_first,
-                smart=smart,
                 oauth_candidates=oauth_candidates,
                 usage=usage,
                 headroom=headroom,
@@ -1387,14 +1205,14 @@ class AutoSwitchEngine:
 
         if not ordered and api_key_candidates and trigger not in _OPPORTUNISTIC_TRIGGERS:
             # Last resort when we must move: metered API-key accounts
-            # (unmeasurable headroom). Never for a below-threshold consume-first
-            # nudge — those API-key accounts have no weekly window to consume.
+            # (unmeasurable headroom). Never for a below-threshold smart
+            # move — those API-key accounts have no weekly window to spend.
             ordered = api_key_candidates
 
         if not ordered:
             if not any_known:
-                # No candidate readable this tick — true for every strategy,
-                # and must not be dressed up as a consume-first hold.
+                # No candidate readable this tick — must not be dressed up as
+                # a below-threshold hold.
                 self._emit(
                     NoSwitchEvent(
                         reason="no-comparison",
@@ -1415,40 +1233,10 @@ class AutoSwitchEngine:
                     )
                 )
                 return TickOutcome.NO_ACTION
-            if trigger == "consume-first":
-                # Below the threshold and healthy: staying put is a correct
-                # outcome, never a block. Distinguish *why* nothing qualified
-                # so an opted-in user can see the strategy working (or inert).
-                if active_reset_ts is None:
-                    # The strictly-sooner filter skips every candidate when the
-                    # active account's weekly reset is unknown — without this
-                    # reason the strategy would look enabled while doing
-                    # nothing, with no way to tell.
-                    self._emit(
-                        NoSwitchEvent(
-                            reason="reset-unknown",
-                            detail=(
-                                "active account's weekly reset time is "
-                                "unknown; consume-first is idle until it "
-                                "is reported"
-                            ),
-                        )
-                    )
-                    return TickOutcome.NO_ACTION
-                # Covers both "everyone resets later" and "sooner ones have no
-                # room" — don't claim the active account resets first when the
-                # real story may be exhausted candidates.
-                self._emit(
-                    NoSwitchEvent(
-                        reason="already-consuming-soonest",
-                        detail="no sooner-resetting account with room to spare",
-                    )
-                )
-                return TickOutcome.NO_ACTION
             # "All exhausted" (and its bounded reset-aware sleep) only when it's
             # literally true: every candidate's usage is known and at its
-            # limit. A candidate that merely failed the proactive hysteresis
-            # gate, or one whose usage is unreadable this tick, can become
+            # limit. A candidate that merely failed the landing gate (under
+            # the threshold with enough room), or one whose usage is unreadable this tick, can become
             # viable at any moment — and the active account can hit 100% and
             # need the at-limit escape — so those keep the normal cadence.
             candidate_headrooms = [headroom.get(n) for n in oauth_candidates]
@@ -1460,9 +1248,8 @@ class AutoSwitchEngine:
                     NoSwitchEvent(
                         reason="no-qualifying-candidate",
                         detail=(
-                            "no candidate is below the threshold and better "
-                            "than the active account by the hysteresis "
-                            "margin, or usage is unreadable this tick"
+                            "no candidate is below the threshold with room "
+                            "to land on, or usage is unreadable this tick"
                         ),
                     )
                 )
@@ -1485,7 +1272,7 @@ class AutoSwitchEngine:
         # -- freshen + switch ----------------------------------------------
         # The departure snapshot of the account we are leaving, taken from the
         # SAME `usage`/`headroom` the ranking just decided on — for
-        # consume-first that is the phase-2 refetch, not the stale one.
+        # smart that is the phase-2 refetch, not the stale one.
         left_snapshot = (
             active_headroom,
             _binding_recovery_ts(usage.get(current), self._models, decided_now),
@@ -1674,7 +1461,7 @@ class AutoSwitchEngine:
                     return None               # beats us outright; not a flip
             elif (
                 settings is not None
-                and left_headroom > 100.0 - self._threshold_for(barred, settings)
+                and left_headroom > 100.0 - settings.threshold
             ):
                 # An unreadable active must not be silently scored as "the
                 # peer does not beat it" -- same landing-eligible fallback
@@ -1757,7 +1544,7 @@ class AutoSwitchEngine:
 
           dominance   `> active x HORIZON_HEADROOM_RATIO + SPENT_HEADROOM_PCT`
                       against the ACTIVE. A peer moved AWAY from for a reason
-                      other than headroom (e.g. consume-first's reset
+                      other than headroom (e.g. smart's perishability
                       ordering) can dominate the active from the moment it
                       was left, and self-improvement against its own
                       departure baseline never fires for an account that had
@@ -1785,7 +1572,7 @@ class AutoSwitchEngine:
         and of the two failure modes the permanent proactive lockout is the
         worse one, because it is persisted and survives a restart and a week of
         wall clock. Absence of evidence releases. This only gates the
-        proactive/consume-first return; `_no_return_account` scopes at-limit
+        proactive/smart return; `_no_return_account` scopes at-limit
         and failover out of the bar by design, so either trigger still
         escapes the account untouched, and the next successful switch
         overwrites the snapshot outright.
@@ -1804,7 +1591,7 @@ class AutoSwitchEngine:
         h = headroom.get(barred)
         left_headroom = state.get("leftHeadroom")
         left_recovery = state.get("leftRecoveryAt")
-        # A `consume-first` departure can ALSO write (None, None) -- the
+        # A `smart` departure can ALSO write (None, None) -- the
         # same shape a real failover writes -- whenever the phase-2 refetch's
         # active row is unmeasurable for headroom but still has a known
         # weekly reset (the split shape `oauth.
@@ -1850,7 +1637,7 @@ class AutoSwitchEngine:
             # when a nearer window starts binding, never as a side effect
             # of the active spending down -- the failure mode a bare
             # dominance leg has, guarded directly in the mutation table.
-            if h is not None and h > 100.0 - self._threshold_for(barred, settings):
+            if h is not None and h > 100.0 - settings.threshold:
                 return True
             peer_recovery_ts = _binding_recovery_ts(usage.get(barred), self._models, now)
             active_recovery_ts = _binding_recovery_ts(usage.get(current), self._models, now)
@@ -1887,12 +1674,12 @@ class AutoSwitchEngine:
         # Dominance over the ACTIVE, only reached once a real baseline is
         # confirmed to exist above -- a peer that was already miles ahead of
         # the active at departure (moved for a DIFFERENT reason -- e.g.
-        # consume-first's reset ordering, not headroom) never "improves" on
+        # smart's perishability ordering, not headroom) never "improves" on
         # its own baseline and would stall on self-improvement alone despite
         # dominating throughout.
         #
         # `active_headroom is None` means "we could not read the active this
-        # tick" -- reachable through the consume-first two-phase commit,
+        # tick" -- reachable through the smart two-phase commit,
         # which reassigns `active_headroom` from a fresh
         # refetch without re-classifying the trigger. That is a DIFFERENT
         # state from "readable, but does not dominate" and must not answer
@@ -1905,7 +1692,7 @@ class AutoSwitchEngine:
         # `active_headroom=None` on this path closes
         # BOTH of `_rank_candidates`'s gates before this leg is ever asked
         # (`_every_account_above_threshold` is False on a None active, and
-        # the consume-first `active_reset_ts` gate is None too), so no
+        # smart's outlook gate refuses an unreadable active too), so no
         # fleet shape has been found where this branch changes a `tick()`
         # outcome. Kept because the call IS reachable (confirmed via the
         # phase-2 refetch) and a future change to those gates could make it
@@ -1916,7 +1703,7 @@ class AutoSwitchEngine:
             if active_headroom is not None:
                 if h > active_headroom * HORIZON_HEADROOM_RATIO + SPENT_HEADROOM_PCT:
                     return True
-            elif h > 100.0 - self._threshold_for(barred, settings):
+            elif h > 100.0 - settings.threshold:
                 return True
         if (
             isinstance(left_headroom, (int, float))
@@ -1937,9 +1724,7 @@ class AutoSwitchEngine:
         self,
         *,
         trigger: str,
-        consume_first: bool,
         oauth_candidates: list[str],
-        smart: bool = False,
         no_return: str | None,
         usage: dict[str, dict | str | None],
         headroom: dict[str, float | None],
@@ -1947,19 +1732,14 @@ class AutoSwitchEngine:
         active_headroom: float | None,
         settings: AutoSwitchSettings,
         now: float,
-    ) -> tuple[list[str], bool, float | None]:
+    ) -> tuple[list[str], bool]:
         """Filter and rank OAuth candidates for this tick's trigger.
 
-        Returns ``(ordered, any_known, active_reset_ts)``. Pure — no emits,
-        no state writes — so the consume-first two-phase commit can run it
-        twice per tick: on the stored snapshot to decide provisionally, then
-        on the escalated refetch to re-verify before switching.
+        Returns ``(ordered, any_known)``. Pure — no emits, no state writes —
+        so the smart two-phase commit can run it twice per tick: on the
+        stored snapshot to decide provisionally, then on the escalated
+        refetch to re-verify before switching.
         """
-        # consume-first ranks by soonest weekly reset; a proactive (below-
-        # threshold) target must reset strictly sooner than where we are.
-        active_reset_ts = (
-            _seven_day_reset_ts(usage.get(current), now) if consume_first else None
-        )
         # When NOTHING is below the threshold — the active account and every
         # candidate all in the 90s — "land somewhere healthy" has no answer,
         # and holding out for one costs the user the session. Sitting still
@@ -1972,8 +1752,8 @@ class AutoSwitchEngine:
         # account is at/over the threshold, so a single healthy peer still
         # wins the normal way, and RECOVERY_HYSTERESIS_S below replaces the
         # percentage-point margin so two accounts in the 90s cannot ping-pong.
-        all_above = _every_account_above_own_threshold(
-            oauth_candidates, headroom, active_headroom, current, self._threshold_for
+        all_above = _every_account_above_threshold(
+            oauth_candidates, headroom, active_headroom, settings.threshold
         )
         # "Is anything worth having?" — the most headroom any candidate with a
         # READABLE row offers. Two exclusions and no others:
@@ -2006,14 +1786,8 @@ class AutoSwitchEngine:
         )
 
         # smart ranks on perishability (recommend.py): the weekly room left
-        # over the hours until that window resets, on the capped scale.
-        active_outlook = (
-            recommend.outlook(
-                usage.get(current), self._rule_for(current), self._models, now
-            )
-            if smart
-            else None
-        )
+        # over the hours until that window resets.
+        active_outlook = recommend.outlook(usage.get(current), self._models, now)
 
         qualifying: list[tuple[tuple, str]] = []
         fallback: list[tuple[tuple, str]] = []
@@ -2025,11 +1799,7 @@ class AutoSwitchEngine:
             any_known = True          # it EXISTS and is readable either way
             if h <= 0:
                 continue  # itself at its limit — never a target
-            cand_outlook = (
-                recommend.outlook(usage.get(num), self._rule_for(num), self._models, now)
-                if smart
-                else None
-            )
+            cand_outlook = recommend.outlook(usage.get(num), self._models, now)
             if num == no_return and not (
                 # The bar's release legs (headroom up, reset nearer) never
                 # see urgency, which grows as a reset approaches: the left
@@ -2037,43 +1807,29 @@ class AutoSwitchEngine:
                 # return. beats() is one-directional (1.5x), so it cannot
                 # flap; cooldown still bounds the rate.
                 trigger == "smart"
-                and cand_outlook is not None
-                and active_outlook is not None
                 and active_outlook.headroom is not None
                 and recommend.beats(cand_outlook, active_outlook)
             ):
                 continue  # the account we just left; see _no_return_account
-            reset_ts = (
-                _seven_day_reset_ts(usage.get(num), now) if consume_first else None
-            )
             recovery_ts = (
                 _binding_recovery_ts(usage.get(num), self._models, now)
                 if all_above
                 else 0.0
             )
             if trigger in _PROACTIVE_TRIGGERS:
-                # Landing must be healthy: an account at/over ITS threshold
-                # would re-trigger on the very next tick. At-limit, hard-limit
-                # and failover are escapes that skip this whole block — any
-                # account with real headroom beats a blocked or dead one.
-                if (100.0 - h) >= self._threshold_for(num) and not all_above:
+                # Landing must be healthy: an account at/over the threshold
+                # would re-trigger on the very next tick. At-limit and failover
+                # are escapes that skip this whole block — any account with
+                # real headroom beats a blocked or dead one.
+                if (100.0 - h) >= settings.threshold and not all_above:
                     continue
-                if (
-                    trigger == "priority"
-                    and self._rule_for(num).priority >= self._rule_for(current).priority
-                ):
-                    continue  # a "return" only ever lands on a more-preferred slot
                 if all_above:
-                    # Checked before the strategies, because with nothing below
-                    # the threshold the strategy question is moot: consume-first
+                    # Checked before the perishability gate, because with
+                    # nothing below the threshold that question is moot: smart
                     # exists to spend perishable WEEKLY quota, and every account
-                    # here is blocked on a window that returns in minutes. Both
-                    # strategies want the same thing — the account that can work
-                    # again first — so both take this gate and the matching key
-                    # below. (Ordering matters: `if consume_first` catching
-                    # first filtered on weekly ordering while the key sorted on
-                    # binding recovery, two different axes, and left
-                    # consume-first users with no anti-flap guard at all.)
+                    # here is blocked on a window that returns in minutes. What
+                    # matters is the account that can work again first, so this
+                    # gate and the matching key below decide.
                     #
                     # WHICH AXIS is decided per candidate, in one place — see
                     # _recovery_is_useful for the four holes that came from
@@ -2107,44 +1863,20 @@ class AutoSwitchEngine:
                                 and recovery_ts
                                 < active_recovery_ts - RECOVERY_HYSTERESIS_S
                             ):
-                                fallback.append((
-                                    (self._rule_for(num).priority, 0, recovery_ts, -h),
-                                    num,
-                                ))
+                                fallback.append(((0, recovery_ts, -h), num))
                             continue
-                elif smart and trigger != "priority":
+                else:
                     # Never land somewhere about to hit a 5-hour limit, and
                     # below the threshold move only to clearly more
                     # perishable quota (the ratio is also the anti-flap).
-                    if cand_outlook is None or not cand_outlook.usable:
+                    if not cand_outlook.usable:
                         continue
                     if trigger == "smart" and (
                         # An unreadable active (e.g. the phase-2 refetch came
                         # back as a sentinel) is no evidence anything beats it.
-                        active_outlook is None
-                        or active_outlook.headroom is None
+                        active_outlook.headroom is None
                         or not recommend.beats(cand_outlook, active_outlook)
                     ):
-                        continue
-                elif consume_first:
-                    # Purely proactive on reset ordering: below the threshold,
-                    # only move to accounts whose weekly window resets sooner
-                    # than the active one (above the threshold we must move, so
-                    # any healthy account qualifies and the sort picks soonest).
-                    if trigger == "consume-first" and (
-                        reset_ts is None
-                        or active_reset_ts is None
-                        or reset_ts >= active_reset_ts
-                    ):
-                        continue
-                elif active_headroom is not None and trigger != "priority":
-                    # best: the candidate must beat the active account by the
-                    # full hysteresis margin (a one-way move like 99%→89%
-                    # qualifies; near-line pairs can't flap back). A priority
-                    # return is about preference, not margin: its anti-flap
-                    # is the landing gate above plus cooldown and the
-                    # no-return bar.
-                    if h - active_headroom < settings.hysteresis_pct:
                         continue
             if all_above and trigger in _PROACTIVE_TRIGGERS:
                 # Ranked on the axis its own gate decided, and TIERED so the two
@@ -2171,22 +1903,14 @@ class AutoSwitchEngine:
                 key: tuple = (
                     (0, recovery_ts, -h) if by_recovery else (1, -h, recovery_ts)
                 )
-            elif smart and cand_outlook is not None:
+            else:
                 # Most perishable quota first, most headroom breaks ties.
                 key = (-(cand_outlook.urgency or 0.0), -h)
-            elif consume_first:
-                # Soonest weekly reset first (unknown resets sort last), most
-                # headroom breaks ties, then sequence order.
-                key = (reset_ts if reset_ts is not None else float("inf"), -h)
-            else:
-                key = (-h,)
-            # Priority (rules.py) leads every key: a more-preferred slot wins
-            # whatever the strategy says, and the strategy orders within a tier.
-            qualifying.append(((self._rule_for(num).priority, *key), num))
-        # Ascending by the strategy's key; list order (sequence order) breaks ties.
+            qualifying.append((key, num))
+        # Ascending by key; list order (sequence order) breaks ties.
         qualifying = qualifying or fallback
         qualifying.sort(key=lambda t: t[0])
-        return [num for _, num in qualifying], any_known, active_reset_ts
+        return [num for _, num in qualifying], any_known
 
     # -- adaptive usage scheduling ---------------------------------------------
 
@@ -2211,7 +1935,7 @@ class AutoSwitchEngine:
         never runs on the pre-escalation snapshot — those triggers imply the
         escalation condition (the deliberate exception: an owned-and-expired
         active is excluded above, so a post-idle-hold failover can run
-        without escalating). The consume-first trigger can fire outside the
+        without escalating). The smart trigger can fire outside the
         escalation band, so it instead decides *provisionally* on the stored
         snapshot and, only when a switch would fire, re-runs an escalated
         collection and re-verifies the choice in ``_tick_inner`` (two-phase
@@ -2288,22 +2012,15 @@ class AutoSwitchEngine:
             scheduled=not stale_candidate_plan,
         )
         usage = {num: entry.decision_value() for num, entry in entries.items()}
-        self._resolve_rules(usage)
 
         active_value = usage.get(current)
-        active_headroom = cap_headroom(
-            oauth.account_headroom(
-                active_value if isinstance(active_value, dict) else None, self._models
-            ),
-            self._rule_for(current),
+        active_headroom = oauth.account_headroom(
+            active_value if isinstance(active_value, dict) else None, self._models
         )
         # The caller's tick-snapshotted threshold, so one tick fetches and
-        # decides on the same value even if apply_threshold() lands mid-tick;
-        # mapped onto the active slot's own rule (capped scale) like the
-        # decision it feeds.
+        # decides on the same value even if apply_threshold() lands mid-tick.
         if threshold is None:
             threshold = self.settings.threshold
-        threshold = effective_threshold(self._rule_for(current), threshold)
         escalate = bool(candidates) and (
             (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
             or (
@@ -2338,7 +2055,7 @@ class AutoSwitchEngine:
             )
             usage = {num: entry.decision_value() for num, entry in entries.items()}
 
-        headroom = self._capped_headroom_by_account(usage)
+        headroom = _headroom_by_account(usage, self._models)
         return entries, usage, headroom
 
     def _perform(
@@ -2398,7 +2115,7 @@ class AutoSwitchEngine:
             state["lastSwitchFrom"] = (result.get("from") or {}).get("number")
             state["leftHeadroom"], recovery = left
             state["leftRecoveryAt"] = None if recovery == float("inf") else recovery
-            # A `consume-first` phase-2 refetch can write the SAME (None,
+            # A `smart` phase-2 refetch can write the SAME (None,
             # None) shape a `failover` departure writes, whenever the
             # refetched active row has a `pct` but is otherwise unmeasurable
             # in the same tick its weekly reset is known --
@@ -2430,9 +2147,9 @@ class AutoSwitchEngine:
     def _check_model_names(
         self, quarantined: set[str], usage: dict[str, dict | str | None]
     ) -> None:
-        """One-shot ``autoswitch.model`` typo guard.
+        """One-shot ``autoswitch.model`` guard.
 
-        A configured name that no account reports means the filter looks
+        A configured model that no account reports means the filter looks
         active while gating nothing. That's only provable once every
         relevant oauth account has readable usage this tick — adaptive
         polling legitimately leaves gaps before that — and never worth a
@@ -2466,7 +2183,7 @@ class AutoSwitchEngine:
                     message=(
                         f"autoswitch.model: {', '.join(missing)} matches no "
                         "account's usage windows — only the 5h/7d limits are "
-                        "being watched for it (typo?)"
+                        "being watched for it"
                     )
                 )
             )
@@ -2540,8 +2257,8 @@ class AutoSwitchEngine:
             if self._blocked_wait_long:
                 # Truly exhausted with no reset time known / no candidates.
                 return max(interval, NO_RESET_FALLBACK_S)
-            # Blocked on something that can resolve any tick (hysteresis,
-            # unreadable usage) — keep the normal cadence so the at-limit
+            # Blocked on something that can resolve any tick (the landing
+            # gate, unreadable usage) — keep the normal cadence so the at-limit
             # escape isn't missed.
         elif outcome is TickOutcome.NO_ACTION and self._idle_hold_slow:
             # Idle-hold: Claude is idle on an expired token — nothing changes

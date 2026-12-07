@@ -1,21 +1,17 @@
-"""Time-aware account ranking: the ``smart`` strategy and every "best pick".
+"""Time-aware account ranking: auto-switch's choice and every "best pick".
 
 Headroom alone treats "40% left, resets in 8 hours" and "40% left, resets in
 6 days" as equal. They are not: the first account's quota is gone in 8 hours
 whether you use it or not, the second's will still be there tomorrow. The
-``smart`` strategy ranks by **urgency** — the weekly room an account has left
+ranking is by **urgency** — the weekly room an account has left
 divided by the hours until that weekly window resets, i.e. the burn rate (in
 % per hour) you would need to use all of it before it expires. The account
 whose quota is closest to being wasted wins; fresh weekly quota is saved.
 
-Two guards keep that from picking something useless:
-
-- a landing floor: the account's *binding* headroom (the tightest window,
-  5-hour included, on the capped scale that honours an owner's hard limit)
-  must be at least :data:`MIN_LANDING_HEADROOM_PCT`, so an account that is
-  about to hit its 5-hour limit is never the pick however urgent its week;
-- urgency is computed on the capped scale too, so a borrowed account whose
-  owner allows 50% offers only what is left under that 50%.
+A landing floor keeps that from picking something useless: the account's
+*binding* headroom (the tightest window, 5-hour included) must be at least
+:data:`MIN_LANDING_HEADROOM_PCT`, so an account that is about to hit its
+5-hour limit is never the pick however urgent its week.
 
 Pure functions over the same usage dicts the engine decides on, so the
 engine, ``cswap list``, the TUI, and the menu bar all agree on the pick.
@@ -29,7 +25,6 @@ from datetime import datetime, timezone
 
 from claude_swap import oauth
 from claude_swap.poll_policy import parse_reset_ts
-from claude_swap.rules import AccountRule, effective_threshold, resolve_rule
 
 FIVE_HOUR_S = 5 * 3600.0
 WEEK_S = 7 * 86400.0
@@ -94,7 +89,7 @@ def project_resets(usage: dict | None, now: float) -> tuple[dict | None, bool]:
 
 @dataclass(frozen=True)
 class Outlook:
-    """What one account offers right now, on its owner's capped scale."""
+    """What one account offers right now."""
 
     headroom: float | None  # binding (tightest window) headroom
     weekly_room: float | None  # room on the binding weekly window
@@ -102,7 +97,6 @@ class Outlook:
     urgency: float | None  # weekly_room / hours to weekly reset, %/h
     binding_label: str | None  # "5h", "7d" or a model name
     binding_reset_ts: float | None
-    capped: bool = False  # held back by the owner's hard limit, not the provider's
 
     @property
     def usable(self) -> bool:
@@ -117,13 +111,10 @@ def _weekly_windows(
 
 def outlook(
     usage: dict | str | None,
-    rule: AccountRule | None,
     models: Sequence[str],
     now: float,
 ) -> Outlook:
     """The account's :class:`Outlook` from a usage dict (sentinels → empty)."""
-    rule = rule or AccountRule()
-    cap = 100.0 - rule.hard_limit
     projected, _ = project_resets(usage if isinstance(usage, dict) else None, now)
     if not isinstance(projected, dict):
         return Outlook(None, None, None, None, None, None)
@@ -131,12 +122,12 @@ def outlook(
     if not windows:
         return Outlook(None, None, None, None, None, None)
     label, pct, resets_at = max(windows, key=lambda w: w[1])
-    headroom = 100.0 - pct - cap
+    headroom = 100.0 - pct
     weekly = _weekly_windows(projected, models)
     weekly_room = weekly_reset_ts = urgency = None
     if weekly:
         _wl, wpct, wreset = max(weekly, key=lambda w: w[1])
-        weekly_room = max(0.0, 100.0 - wpct - cap)
+        weekly_room = max(0.0, 100.0 - wpct)
         weekly_reset_ts = parse_reset_ts(wreset)
         hours = (
             (weekly_reset_ts - now) / 3600.0
@@ -151,35 +142,24 @@ def outlook(
         urgency=urgency,
         binding_label=label,
         binding_reset_ts=parse_reset_ts(resets_at),
-        capped=cap > 0 and headroom < MIN_LANDING_HEADROOM_PCT <= 100.0 - pct,
     )
 
 
-def landable(o: Outlook, rule: AccountRule | None, threshold: float | None) -> bool:
-    """Usable AND below the account's own swap point (the engine's landing
-    gate): landing above it would only switch straight back out."""
+def landable(o: Outlook, threshold: float | None) -> bool:
+    """Usable AND below the switch threshold (the engine's landing gate):
+    landing above it would only switch straight back out."""
     if not o.usable:
         return False
     if threshold is None or o.headroom is None:
         return True
-    return 100.0 - o.headroom < effective_threshold(rule or AccountRule(), threshold)
+    return 100.0 - o.headroom < threshold
 
 
-def sort_key(
-    o: Outlook, priority: int = 0, strategy: str = "smart", ok: bool | None = None
-) -> tuple:
+def sort_key(o: Outlook, ok: bool | None = None) -> tuple:
     """Ascending sort key: landable (``ok``, default ``o.usable``) first, then
-    rule priority, then the strategy's order — the most perishable quota
-    (``smart``), the soonest weekly reset (``consume-first``) or the most
-    headroom (``best``) — with the most headroom breaking ties."""
+    the most perishable quota, with the most headroom breaking ties."""
     headroom = -(o.headroom if o.headroom is not None else -1e9)
-    if strategy == "best":
-        order: float = headroom
-    elif strategy == "consume-first":
-        order = o.weekly_reset_ts if o.weekly_reset_ts is not None else float("inf")
-    else:
-        order = -(o.urgency or 0.0)
-    return (0 if (o.usable if ok is None else ok) else 1, priority, order, headroom)
+    return (0 if (o.usable if ok is None else ok) else 1, -(o.urgency or 0.0), headroom)
 
 
 def beats(candidate: Outlook, active: Outlook) -> bool:
@@ -194,49 +174,46 @@ def beats(candidate: Outlook, active: Outlook) -> bool:
 
 
 def _scored(
-    accounts: Mapping[str, tuple[dict | str | None, AccountRule | None]],
+    accounts: Mapping[str, dict | str | None],
     models: Sequence[str],
     now: float,
     exclude: Iterable[str],
-    strategy: str,
     threshold: float | None,
 ) -> list[tuple[str, Outlook, bool]]:
     skip = set(exclude)
     scored = []
-    for num, (usage, rule) in accounts.items():
+    for num, usage in accounts.items():
         if num in skip:
             continue
-        o = outlook(usage, rule, models, now)
-        ok = landable(o, rule, threshold)
-        scored.append((sort_key(o, (rule or AccountRule()).priority, strategy, ok), num, o, ok))
+        o = outlook(usage, models, now)
+        ok = landable(o, threshold)
+        scored.append((sort_key(o, ok), num, o, ok))
     scored.sort(key=lambda t: t[0])
     return [(num, o, ok) for _key, num, o, ok in scored]
 
 
 def rank(
-    accounts: Mapping[str, tuple[dict | str | None, AccountRule | None]],
+    accounts: Mapping[str, dict | str | None],
     models: Sequence[str],
     now: float,
     exclude: Iterable[str] = (),
-    strategy: str = "smart",
     threshold: float | None = None,
 ) -> list[tuple[str, Outlook]]:
-    """Every account, best pick first. ``accounts`` maps number →
-    ``(usage, rule)``. Accounts that cannot be landed on (unreadable, at a
-    limit, or past their own swap point given ``threshold``) sort last."""
-    return [(num, o) for num, o, _ in _scored(accounts, models, now, exclude, strategy, threshold)]
+    """Every account, best pick first. ``accounts`` maps number → usage.
+    Accounts that cannot be landed on (unreadable, at a limit, or past the
+    switch ``threshold``) sort last."""
+    return [(num, o) for num, o, _ in _scored(accounts, models, now, exclude, threshold)]
 
 
 def best(
-    accounts: Mapping[str, tuple[dict | str | None, AccountRule | None]],
+    accounts: Mapping[str, dict | str | None],
     models: Sequence[str],
     now: float,
     exclude: Iterable[str] = (),
-    strategy: str = "smart",
     threshold: float | None = None,
 ) -> tuple[str, Outlook] | None:
     """The recommended account, or None when nothing can be landed on."""
-    ranked = _scored(accounts, models, now, exclude, strategy, threshold)
+    ranked = _scored(accounts, models, now, exclude, threshold)
     if ranked and ranked[0][2]:
         return ranked[0][0], ranked[0][1]
     return None
@@ -246,7 +223,6 @@ def snapshot_pick(
     accounts: Iterable,
     models: Sequence[str],
     now: float,
-    strategy: str = "smart",
     threshold: float | None = None,
 ) -> tuple[str | None, dict[str, Outlook]]:
     """``(best pick, every account's outlook)`` for a UI snapshot.
@@ -257,19 +233,18 @@ def snapshot_pick(
     good reading even when it is old: the UI marks staleness itself.
     """
     outlooks: dict[str, Outlook] = {}
-    eligible: dict[str, tuple[dict | None, AccountRule]] = {}
+    eligible: dict[str, dict] = {}
     for acc in accounts:
         usage = None if acc.usage.sentinel else acc.usage.last_good
-        rule = resolve_rule(acc.rule, usage, now)
-        outlooks[acc.number] = outlook(usage, rule, models, now)
+        outlooks[acc.number] = outlook(usage, models, now)
         if (
             acc.kind == "oauth"
             and acc.switchable
             and not acc.disabled
             and isinstance(usage, dict)
         ):
-            eligible[acc.number] = (usage, rule)
-    pick = best(eligible, models, now, strategy=strategy, threshold=threshold)
+            eligible[acc.number] = usage
+    pick = best(eligible, models, now, threshold=threshold)
     return (pick[0] if pick else None), outlooks
 
 
@@ -292,7 +267,7 @@ def reason(o: Outlook, now: float) -> str:
     if o.headroom is None:
         return "usage unknown"
     if not o.usable:
-        limit = "owner cap" if o.capped else f"{o.binding_label} limit"
+        limit = f"{o.binding_label} limit"
         if o.binding_reset_ts is not None and o.binding_reset_ts > now:
             return f"{limit} · back in {format_duration(o.binding_reset_ts - now)}"
         return limit

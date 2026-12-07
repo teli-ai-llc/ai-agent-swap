@@ -16,11 +16,10 @@ from claude_swap.settings import (
     SETTING_SPECS,
     atomic_write_json,
     AutoSwitchSettings,
-    PoolSettings,
     T3Settings,
     UiSettings,
+    counted_models,
     effective_settings,
-    load_pool_settings,
     load_settings,
     load_ui_settings,
     merged_with_cli,
@@ -37,7 +36,6 @@ def _args(**kwargs) -> argparse.Namespace:
         "interval": None,
         "cooldown": None,
         "include_api_key_accounts": None,
-        "strategy": None,
     }
     defaults.update(kwargs)
     return argparse.Namespace(**defaults)
@@ -68,7 +66,6 @@ class TestLoadSettings:
             "autoswitch": {
                 "threshold": 200,
                 "intervalSeconds": 1,
-                "hysteresisPct": -5,
                 "unhealthyTicks": 0,
                 "deadTokenStrikes": 99,
             }
@@ -76,7 +73,6 @@ class TestLoadSettings:
         loaded = load_settings(tmp_path)
         assert loaded.threshold == 99.9
         assert loaded.interval_seconds == 15.0  # usage-cache TTL floor
-        assert loaded.hysteresis_pct == 0.0
         assert loaded.unhealthy_ticks == 1
         assert loaded.dead_token_strikes == 10  # clamped to the [1, 10] range
 
@@ -88,17 +84,23 @@ class TestLoadSettings:
         assert loaded.threshold == AutoSwitchSettings().threshold
         assert loaded.include_api_key_accounts is True
 
-    def test_unsupported_strategy_falls_back_to_best(self, tmp_path: Path):
-        settings_path(tmp_path).write_text(
-            json.dumps({"autoswitch": {"strategy": "chaos"}})
-        )
-        assert load_settings(tmp_path).strategy == "best"
+    def test_old_strategy_and_hysteresis_keys_are_ignored(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(json.dumps({
+            "autoswitch": {"strategy": "consume-first", "hysteresisPct": 3}
+        }))
+        assert load_settings(tmp_path) == AutoSwitchSettings()
 
-    def test_consume_first_is_a_valid_strategy(self, tmp_path: Path):
-        settings_path(tmp_path).write_text(
-            json.dumps({"autoswitch": {"strategy": "consume-first"}})
-        )
-        assert load_settings(tmp_path).strategy == "consume-first"
+    def test_model_defaults_to_all(self, tmp_path: Path):
+        assert load_settings(tmp_path).model == "all"
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [("Fable", "fable"), (" FABLE ", "fable"), ("all", "all"),
+         ("Opus", "all"), ("Fable,Opus", "all"), (123, "all")],
+    )
+    def test_model_reads_fable_or_else_all(self, tmp_path: Path, raw, expected):
+        settings_path(tmp_path).write_text(json.dumps({"autoswitch": {"model": raw}}))
+        assert load_settings(tmp_path).model == expected
 
     def test_dead_token_strikes_default_is_one(self, tmp_path: Path):
         assert load_settings(tmp_path).dead_token_strikes == 1
@@ -113,9 +115,26 @@ class TestLoadSettings:
         )
         assert load_settings(tmp_path).dead_token_strikes == 1
 
-    def test_set_strategy_consume_first(self, tmp_path: Path):
-        set_setting(tmp_path, "autoswitch.strategy", "consume-first")
-        assert load_settings(tmp_path).strategy == "consume-first"
+    def test_set_model_is_case_insensitive(self, tmp_path: Path):
+        assert set_setting(tmp_path, "autoswitch.model", "Fable") == "fable"
+        raw = json.loads(settings_path(tmp_path).read_text())
+        assert raw["autoswitch"]["model"] == "fable"
+        assert load_settings(tmp_path).model == "fable"
+
+    def test_set_model_rejects_other_values(self, tmp_path: Path):
+        with pytest.raises(ConfigError, match="one of: all, fable"):
+            set_setting(tmp_path, "autoswitch.model", "Opus")
+        assert not settings_path(tmp_path).exists()
+
+
+class TestCountedModels:
+    def test_fable_counts_only_the_fable_window(self):
+        assert counted_models("fable") == ("Fable",)
+
+    def test_anything_else_counts_every_window(self):
+        assert counted_models("all") == ("all",)
+        assert counted_models(None) == ("all",)
+        assert counted_models("Opus") == ("all",)
 
 
 class TestSaveSettings:
@@ -170,22 +189,25 @@ class TestUiSettings:
         with pytest.raises(ConfigError, match="dark, light"):
             set_setting(tmp_path, "ui.theme", "purple")
 
-    def test_reads_auto_live_and_inactive_cards(self, tmp_path: Path):
-        settings_path(tmp_path).write_text(
-            json.dumps({"ui": {"autoLive": True, "inactiveCards": "mini"}})
-        )
-        assert load_ui_settings(tmp_path) == UiSettings(
-            theme="auto", auto_live=True, inactive_cards="mini"
-        )
+    def test_reads_auto_live(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(json.dumps({"ui": {"autoLive": True}}))
+        assert load_ui_settings(tmp_path) == UiSettings(theme="auto", auto_live=True)
 
     def test_bad_ui_values_fall_back_per_key(self, tmp_path: Path):
         # One bad value must not reset the good ones beside it.
         settings_path(tmp_path).write_text(json.dumps({
-            "ui": {"theme": "light", "autoLive": "yes", "inactiveCards": "huge"},
+            "ui": {"theme": "light", "autoLive": "yes"},
         }))
-        assert load_ui_settings(tmp_path) == UiSettings(
-            theme="light", auto_live=False, inactive_cards="full"
+        assert load_ui_settings(tmp_path) == UiSettings(theme="light", auto_live=False)
+
+    def test_a_removed_ui_setting_in_an_old_file_is_ignored(self, tmp_path: Path):
+        # ui.inactiveCards belonged to the dashboard the account table replaced.
+        settings_path(tmp_path).write_text(
+            json.dumps({"ui": {"theme": "light", "inactiveCards": "mini"}})
         )
+        assert load_ui_settings(tmp_path) == UiSettings(theme="light")
+        with pytest.raises(ConfigError):
+            set_setting(tmp_path, "ui.inactiveCards", "mini")
 
     def test_set_and_unset_auto_live(self, tmp_path: Path):
         assert set_setting(tmp_path, "ui.autoLive", "true") is True
@@ -194,11 +216,6 @@ class TestUiSettings:
         assert load_ui_settings(tmp_path).auto_live is True
         assert unset_setting(tmp_path, "ui.autoLive") is True
         assert load_ui_settings(tmp_path).auto_live is False
-
-    def test_set_inactive_cards_validates_choice(self, tmp_path: Path):
-        assert set_setting(tmp_path, "ui.inactiveCards", "mini") == "mini"
-        with pytest.raises(ConfigError, match="full, mini"):
-            set_setting(tmp_path, "ui.inactiveCards", "huge")
 
 
 class TestSettingSpecs:
@@ -212,16 +229,12 @@ class TestSettingSpecs:
         assert by_section["ui"] == {
             f.name for f in UiSettings.__dataclass_fields__.values()
         }
-        assert by_section["pool"] == {
-            f.name for f in PoolSettings.__dataclass_fields__.values()
-        }
         assert by_section["t3"] == {f.name for f in T3Settings.__dataclass_fields__.values()}
 
     def test_defaults_match_dataclass(self):
         sources = {
             "autoswitch": AutoSwitchSettings(),
             "ui": UiSettings(),
-            "pool": PoolSettings(),
             "t3": T3Settings(),
         }
         for spec in SETTING_SPECS.values():
@@ -248,23 +261,6 @@ class TestSetUnsetSetting:
     def test_set_rejects_unknown_key(self, tmp_path: Path):
         with pytest.raises(ConfigError, match="unknown setting"):
             set_setting(tmp_path, "autoswitch.bogus", "1")
-
-    def test_set_string_kind_round_trips(self, tmp_path: Path):
-        assert set_setting(tmp_path, "autoswitch.model", "Fable") == "Fable"
-        raw = json.loads(settings_path(tmp_path).read_text())
-        assert raw["autoswitch"]["model"] == "Fable"
-        assert load_settings(tmp_path).model == "Fable"
-
-    def test_set_string_kind_rejects_empty(self, tmp_path: Path):
-        with pytest.raises(ConfigError, match="unset"):
-            set_setting(tmp_path, "autoswitch.model", "   ")
-        assert not settings_path(tmp_path).exists()
-
-    def test_garbage_model_value_falls_back_to_none(self, tmp_path: Path):
-        settings_path(tmp_path).write_text(
-            json.dumps({"autoswitch": {"model": 123}})
-        )
-        assert load_settings(tmp_path).model is None
 
     def test_set_rejects_bool_words_strictly(self, tmp_path: Path):
         assert set_setting(tmp_path, "autoswitch.includeApiKeyAccounts", "FALSE") is False
@@ -332,12 +328,8 @@ class TestMergedWithCli:
         assert merged.include_api_key_accounts is True
 
     def test_model_override(self):
-        merged = merged_with_cli(AutoSwitchSettings(), _args(model="Fable"))
-        assert merged.model == "Fable"
-
-    def test_strategy_override(self):
-        merged = merged_with_cli(AutoSwitchSettings(), _args(strategy="consume-first"))
-        assert merged.strategy == "consume-first"
+        merged = merged_with_cli(AutoSwitchSettings(), _args(model="fable"))
+        assert merged.model == "fable"
 
 
 class TestAtomicWriteThroughSymlink:
@@ -418,34 +410,12 @@ class TestAtomicWriteThroughSymlink:
         assert (tracked.stat().st_mode & 0o777) == 0o600, "file still 0600"
 
 
-class TestPoolSettings:
-    def test_defaults_when_file_missing(self, tmp_path):
-        assert load_pool_settings(tmp_path) == PoolSettings()
-        assert PoolSettings().poll_interval_seconds == 30.0
-        assert PoolSettings().enabled is True
-        assert PoolSettings().url is None
-
-    def test_set_and_load_round_trip(self, tmp_path):
-        set_setting(tmp_path, "pool.url", "https://abc.supabase.co/")
-        set_setting(tmp_path, "pool.anonKey", "anon-1")
-        set_setting(tmp_path, "pool.pollIntervalSeconds", "45")
-        set_setting(tmp_path, "pool.enabled", "false")
-        loaded = load_pool_settings(tmp_path)
-        # trailing slash stripped so URL joins never double it
-        assert loaded == PoolSettings(
-            url="https://abc.supabase.co", anon_key="anon-1",
-            poll_interval_seconds=45.0, enabled=False,
-        )
-
-    def test_bad_values_degrade_per_key(self, tmp_path):
-        (tmp_path / "settings.json").write_text(
-            '{"pool": {"url": 5, "pollIntervalSeconds": 1, "enabled": "yes"}}'
-        )
-        loaded = load_pool_settings(tmp_path)
-        assert loaded.url is None
-        assert loaded.poll_interval_seconds == 10.0   # clamped to the floor
-        assert loaded.enabled is True                 # non-bool -> default
-
-    def test_listed_by_effective_settings(self, tmp_path):
-        keys = {spec.dotted for spec, _, _ in effective_settings(tmp_path)}
-        assert {"pool.url", "pool.anonKey", "pool.pollIntervalSeconds", "pool.enabled"} <= keys
+def test_an_old_pool_section_is_ignored(tmp_path):
+    settings_path(tmp_path).write_text(json.dumps({
+        "autoswitch": {"threshold": 80},
+        "pool": {"url": "https://abc.supabase.co", "anonKey": "k", "enabled": True},
+    }))
+    assert load_settings(tmp_path).threshold == 80.0
+    assert not any(spec.section == "pool" for spec, _, _ in effective_settings(tmp_path))
+    set_setting(tmp_path, "ui.theme", "dark")
+    assert load_ui_settings(tmp_path).theme == "dark"

@@ -43,25 +43,18 @@ class TestConfigList:
             "autoswitch.threshold",
             "autoswitch.intervalSeconds",
             "autoswitch.cooldownSeconds",
-            "autoswitch.hysteresisPct",
-            "autoswitch.strategy",
             "autoswitch.includeApiKeyAccounts",
             "autoswitch.unhealthyTicks",
             "autoswitch.model",
             "autoswitch.deadTokenStrikes",
             "ui.theme",
             "ui.autoLive",
-            "ui.inactiveCards",
-            "pool.url",
-            "pool.anonKey",
-            "pool.pollIntervalSeconds",
-            "pool.enabled",
             "t3.autoSync",
             "t3.settingsPath",
             "t3.intervalSeconds",
         ):
             assert key in out
-        assert out.count("(default)") == 19
+        assert out.count("(default)") == 12
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -88,7 +81,7 @@ class TestConfigList:
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 19
+        assert len(by_key) == 12
         assert by_key["autoswitch.threshold"]["value"] == 90.0
         assert by_key["autoswitch.threshold"]["isSet"] is False
         assert by_key["autoswitch.includeApiKeyAccounts"]["value"] is False
@@ -181,10 +174,10 @@ class TestConfigValidation:
         assert code == 1
         assert "expects an integer" in err
 
-    def test_bad_strategy_exits_1(self, temp_home, capsys):
-        code, _, err = _run(["set", "autoswitch.strategy", "chaos"], capsys)
+    def test_bad_model_exits_1(self, temp_home, capsys):
+        code, _, err = _run(["set", "autoswitch.model", "Opus"], capsys)
         assert code == 1
-        assert "must be one of: best" in err
+        assert "must be one of: all, fable" in err
 
     def test_unknown_key_json_error_envelope(self, temp_home, capsys):
         code, out, _ = _run(["--json", "get", "autoswitch.bogus"], capsys)
