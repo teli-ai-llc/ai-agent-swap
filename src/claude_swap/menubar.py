@@ -641,8 +641,8 @@ def run(switcher) -> int:
             # Lock-free handoff: worker only rebinds plain attributes (atomic in
             # CPython); the main-thread sync tick reads them. While the engine
             # runs it already paces all fetching, so the display reads store-only.
-            from claude_swap.pool.sync import run_pass_quietly
-            run_pass_quietly(self.switcher)
+            from claude_swap.t3_sync import run_auto_sync_quietly
+            run_auto_sync_quietly(self.switcher)
             try:
                 try:
                     raw = self._snapshot_source.take(

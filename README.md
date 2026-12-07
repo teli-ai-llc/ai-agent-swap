@@ -2,9 +2,6 @@
 
 Multi-account switcher for Claude Code. Easily switch between multiple Claude accounts without logging out, or let it switch for you before you hit a rate limit. Track usage for every account in a live dashboard, and run accounts in parallel. Works with both the Claude Code CLI and the VS Code extension.
 
-> **Teli teammates:** this is our build with the shared team pool. Start with the
-> [Team pool guide](#team-pool-guide), not the PyPI install below.
-
 ## Installation
 
 ### Using uv (recommended)
@@ -50,277 +47,6 @@ pipx upgrade claude-swap
 ```
 
 After upgrading, a menu bar panel keeps the old build until you re-run `cswap panel --install-service`.
-
-## Team pool guide
-
-For teammates joining the shared pool: install, log in, share your login, and
-tune how much of it others may use.
-
-cswap switches Claude Code between accounts. The team pool lets us share our
-Claude logins, so when your account runs out of quota, cswap moves you onto a
-teammate's spare capacity automatically, and moves you back when yours resets.
-
-You stay in control of your own login: you decide whether it is shared and
-how much of it teammates may use.
-
-**Time needed:** about 5 minutes. **Works on:** macOS, Windows and Linux.
-
-### 1. Before you start
-
-- Claude Code is installed and you are signed in with **your own** account.
-- `uv` is installed. If not: `curl -LsSf https://astral.sh/uv/install.sh | sh`
-  (Windows: `winget install astral-sh.uv`, then open a new terminal).
-- You have the pool URL, the anon key and the pool code from Austin.
-
-### 2. Install
-
-The **0.27.0b2** team build adds a searchable account dashboard with Yours/Shared
-filters, clearer row selection, integrated sharing actions, and optional automatic
-T3 provider sync. T3 provider names use each account's full email address.
-
-Use our build. The `claude-swap` package on PyPI is the public upstream and
-has no pool feature.
-
-```bash
-uv tool install --force git+https://github.com/teli-ai-llc/ai-agent-swap.git
-cswap --version
-```
-
-`--force` also replaces an older or upstream copy if you had one.
-
-### 3. Log in to the pool
-
-Once per machine. No password of your own, no invite, no email: your work
-email plus the team's pool code.
-
-```bash
-cswap pool login \
-  --url <POOL_URL> \
-  --anon-key <ANON_KEY>
-```
-
-Get `<POOL_URL>`, `<ANON_KEY>` and the pool code from the pinned message in the
-team Slack channel, or ask Austin. They are not in this README because this
-repository is public.
-
-1. Type your `@teli.ai` email.
-2. Type the pool code at the hidden prompt.
-3. You should see `Logged in to the pool as you@teli.ai (member)` and a line
-   like `pulled 3 account(s)`. Those are teammates' shared logins. A first
-   login also says `Welcome to the pool`: your membership was created just now.
-
-The URL and key are saved, so later logins are just `cswap pool login`.
-Only `@teli.ai` addresses are accepted.
-
-**This also turns off Claude Code's Remote Control on your machine.** The login
-writes `disableRemoteControl: true` into `~/.claude/settings.json`. Without it,
-a session you start while running on a teammate's login would show up in
-*their* claude.ai and they could drive it. Leave it off on any pooled machine.
-
-### 4. Share your own login
-
-While Claude Code is signed in as you:
-
-```bash
-cswap add --pool
-```
-
-Then set how much of it teammates may use. **Always pass both flags**; a flag
-you leave out is reset to "no limit".
-
-```bash
-cswap list                                         # find your slot number
-cswap pool share 1 --swap-limit 80 --hard-limit
-```
-
-- **`--hard-limit`** on its own is the **pace** limit: teammates may use your
-  login only up to the share of your 7-day window that has already passed.
-  Two days into your week that is about 29%, five days in about 71%, and
-  right after your weekly reset it is 0 until the clock has moved. Whatever
-  they use, your login is never ahead of pace when you come back to it, and
-  the cap grows on its own; there is nothing to adjust.
-- **`--hard-limit 50`** is the fixed alternative: never past 50% of the
-  7-day window (or a model's weekly limit auto-switch watches, such as
-  Fable), whatever the day. Use it when you want a flat
-  reserve instead of a schedule.
-- **`--hard-limit 50 --taper`** keeps your 50% reserve only for the part of
-  the week that is left: the cap is `100 - (100 - 50) × share of the week
-  left`. Right after your reset it is 50%; with 40% of the week left it is
-  80%; at the reset it is 100%. The quota you were holding back becomes
-  borrowable just before it would expire unused, which is what teammates
-  on the `smart` strategy are looking for. Needs migration 0005 on the
-  pool (`supabase/migrations/0005_pool_taper_limit.sql`); until then
-  cswap refuses a taper share by name.
-- **swap limit 80** is where a teammate's cswap starts looking for a better
-  account while it is on yours.
-- `--private` publishes it for your own machines only, not the team.
-- `cswap pool unshare 1` withdraws it. It disappears from teammates' machines.
-
-Have more than one Claude account? Sign in to Claude Code with each
-(`/login`), run `cswap add --pool`, and set its limits the same way.
-
-### 5. Keep it syncing in the background
-
-Claude logins rotate their tokens. Syncing is what keeps everyone's copy alive.
-
-```bash
-cswap sync --install-service      # macOS and Windows: runs at login, syncs every 30 s
-cswap panel --install-service     # optional, macOS only: live dashboard in the menu bar ("CS")
-```
-
-On Windows the service is a per-user startup entry (Task Manager → Startup
-apps shows it as `com.cswap.sync`) running without a window; no admin rights
-needed. Logs are in `%USERPROFILE%\.claude-swap-backup\services\`. Check it
-with `cswap sync --service-status`. To update, see
-[Updating the team build](#updating-the-team-build): the sync must be stopped first.
-
-On Linux, run `cswap sync` under systemd or your service manager of choice.
-
-### 6. Turn on automatic switching
-
-```bash
-cswap config set autoswitch.deadTokenStrikes 2   # recommended on pooled machines
-cswap auto                                       # foreground loop; leave it running
-```
-
-Or open the dashboard with `cswap` and choose **Auto-switch view**. In the
-menu bar app it is *Settings → Auto-switch accounts*.
-
-It switches when your active account reaches 90% of a window, and it is safe
-while Claude Code is working. Your own accounts are priority 1. Borrowed ones
-are priority 2, so they are used only when yours are out, and cswap returns to
-yours as soon as they have room.
-
-### Everyday commands
-
-| I want to | Command |
-|---|---|
-| See every account and its usage | `cswap list` |
-| Open the dashboard | `cswap` |
-| See who I am in the pool and what is linked | `cswap pool status` |
-| Switch to the account with the most quota | `cswap switch --strategy best` |
-| Switch to a specific account | `cswap switch 3` |
-| See which account is active | `cswap status` |
-| Force a sync right now | `cswap sync --once` |
-
-### Adjusting things
-
-**How much teammates may use of MY login.** Re-run share with both flags:
-
-```bash
-cswap pool share 1 --swap-limit 80 --hard-limit         # pace: never ahead of my week
-cswap pool share 1 --swap-limit 70 --hard-limit 40      # or a fixed 40%
-cswap pool share 1 --swap-limit 70 --hard-limit 40 --taper   # 40%, loosening as my week runs out
-cswap pool share 1 --swap-limit off --hard-limit off    # no limits
-```
-
-New limits reach every teammate's machine on its next sync, within about 30
-seconds. Nobody has to do anything.
-
-**How much I use of a BORROWED login.** Borrowed logins arrive with the
-owner's limits and follow the owner's later changes. You can make yours
-stricter and it will stick. A looser value is pulled back to the owner's
-limit at the next sync of that login. `cswap rule` shows a pace or taper
-limit with the number it means right now, e.g. `hard pace (61%)` or
-`hard 50% taper (now 80%)`.
-
-```bash
-cswap rule                                   # show every account's rule
-cswap rule 4 --hard-limit                    # use slot 4 only up to where its week stands
-cswap rule 4 --hard-limit 30                 # or only to a fixed 30%
-```
-
-**My own accounts.**
-
-```bash
-cswap rule 1 --swap-limit 95                 # leave my main account a bit later
-cswap rule 2 --priority 2 --hard-limit       # my second account is a backup, kept on pace
-cswap rule 2 --reset                         # back to defaults
-```
-
-**When auto-switch kicks in, for every account.**
-
-```bash
-cswap config                                 # show all settings
-cswap config set autoswitch.threshold 80     # switch earlier (default 90)
-cswap config set autoswitch.model Fable      # also switch on the Fable weekly limit
-cswap config set autoswitch.strategy smart   # use quota that would expire first
-```
-
-**Rest an account without removing it.**
-
-```bash
-cswap disable 3
-cswap enable 3
-```
-
-### Rules of the road
-
-- **Never run `/logout` in Claude Code while on a borrowed login.** A real
-  logout kills that login for its owner and for everyone else. To change
-  accounts use `cswap switch`. To add another account of your own use `/login`.
-- Anyone in the pool can technically read a shared login's token. Share only
-  accounts you are fine with teammates using.
-- Respect the owner's limits. They are honoured by your cswap, not the server.
-- Keep Remote Control off on any machine that is logged in to the pool.
-
-### When something needs attention
-
-**"your account … needs re-login".** Your login's token died (it lapsed, or
-someone logged out). Sign in to Claude Code as that account, then:
-
-```bash
-cswap add
-```
-
-The fresh login flows to everyone within about 30 seconds.
-
-**"is already a pool member but the code does not match".** The pool code
-was mistyped, or it changed. Ask Austin for the current one.
-
-**"the project still requires email confirmation".** A Supabase setting is
-wrong on the admin side. Tell Austin: Confirm email must be off.
-
-**"its allowed email domains do not include yours".** Use your `@teli.ai`
-address.
-
-**"Remote Control is not disabled…" in `cswap pool status`.** Someone removed
-the setting. Run `cswap pool login` again to restore it.
-
-**Anything else.** Run the command again with `--debug`, and check
-`~/.claude-swap-backup/claude-swap.log`. Send both to Austin.
-
-### Updating the team build
-
-```bash
-uv tool install --force git+https://github.com/teli-ai-llc/ai-agent-swap.git
-cswap panel --install-service     # only if you use the panel: rebuilds it for the new version
-```
-
-**On Windows, stop the background sync first.** It runs from cswap's install
-folder, and Windows will not delete files a running program has open, so the
-install fails halfway and leaves `cswap` broken. Use these three steps instead:
-
-```powershell
-cswap sync --uninstall-service
-uv tool install --force git+https://github.com/teli-ai-llc/ai-agent-swap.git
-cswap sync --install-service
-```
-
-If an update already failed with `Access is denied`, `cswap` no longer runs, so
-stop the sync from Task Manager (end the `pythonw.exe` running from
-`uv\tools\claude-swap`) and run the last two steps.
-
-### Leaving the pool
-
-```bash
-cswap pool unshare 1      # optional: withdraw your login from the team first
-cswap pool logout         # signs out and removes borrowed logins from this machine
-```
-
-`cswap pool logout --keep` signs out but leaves the borrowed logins in place.
-Remote Control stays disabled; re-enable it in `~/.claude/settings.json` if
-you want it back.
 
 ## Usage
 
@@ -473,25 +199,23 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, and the auto-switcher, all keyboard-driven. Works on macOS, Linux, and Windows.
 
-The terminal dashboard uses a searchable table, with one row per account and full usage details for the selected row. **Your accounts** includes local accounts and accounts you own in the pool. **Shared accounts** includes accounts available to the team, including your own shared accounts. An account you own can appear in both filters; private accounts synced across your machines remain in **Your accounts**.
+The terminal dashboard uses a searchable table, with one row per account and full usage details for the selected row.
 
-Use the arrow keys to select an account, **Enter** or **s** to switch, **/** to search, and **m** for actions on the selected account. Sharing is integrated here: manage sharing on your own accounts, or open **Sharing connection & sync** to connect, view status, sync, or disconnect. Shared accounts belonging to someone else do not offer owner sharing controls. Each usage cell shows how much is used and how long until that window resets (`47% · 2h 13m`); full reset times and per-model quotas live in the selected account's detail area. An asterisk beside a percentage marks a reading older than five minutes (inactive accounts are polled every 5–10 minutes) — still the best number known, shown for reference. A window whose reset time has passed reads `0% · just reset` until the next check confirms it.
+Use the arrow keys to select an account, **Enter** or **s** to switch, **/** to search, and **m** for actions on the selected account. Each usage cell shows how much is used and how long until that window resets (`47% · 2h 13m`); full reset times and per-model quotas live in the selected account's detail area. An asterisk beside a percentage marks a reading older than five minutes (inactive accounts are polled every 5–10 minutes) — still the best number known, shown for reference. A window whose reset time has passed reads `0% · just reset` until the next check confirms it.
 
 **★ Best pick.** The account auto-switch would choose right now, under your configured strategy, is starred in the table, the cards, `cswap list`, `cswap list --compact`, the auto-switch view's *Next best* list and the menu bar, with the reason (`62% left this week · resets in 1d 4h`). Accounts that cannot be picked say why and when they're back (`Fable limit · back in 22h`, `owner cap · back in 1d 9h`). The menu bar's *Switch to best* names its target before you click it.
 
 **Reading the bars.** Every bar carries a white `│` at the share of its window that has already gone by: fill past that mark means the account is being used faster than an even pace. The yellow `┃` is the auto-switch point and the red `┃` an owner's hard limit.
 
-To remove a local account, select it and press **Delete**, or choose **Remove selected account locally** under **m → Actions**, then confirm. A pooled account remains in the pool and can return after a pool update. For an account you own, **Withdraw account from shared pool** removes it from syncing for everyone; you can then remove its local copy. Accounts owned by teammates can only be withdrawn by their owner.
+To remove a local account, select it and press **Delete**, or choose **Remove selected account locally** under **m → Actions**, then confirm.
 
 The macOS menu bar panel shows this same account table. In the auto-switch view, `t` sets the threshold, `m` cycles the per-model limit (off → Fable → all), and `l` goes live; all three are saved, so the view reopens the way you left it. The engine in that view runs only while the view is open — for always-on switching use `cswap auto` or the menu bar.
 
-For a compact CLI roster, use `cswap list --compact`. Add `--scope mine` or `--scope shared` to filter by ownership/sharing, and `--search TEXT` to find an account. These filters also work with `--json`; filtered JSON rows include `ownership` (`mine` / `team`) and `sharing` (`private` / `shared` / `unknown`). The unfiltered JSON contract remains unchanged.
-
-Sharing also has direct commands: `cswap connect`, `cswap sharing`, `cswap share ACCOUNT`, `cswap unshare ACCOUNT`, and `cswap disconnect`. These use the existing pool operations and accept their options; the original `cswap pool …` commands remain available.
+For a compact CLI roster, use `cswap list --compact`. Add `--search TEXT` to find an account; it also works with `--json`.
 
 ### Use cswap accounts in T3
 
-For automatic account discovery, open **Actions → T3 account sync** in the terminal dashboard, or press **i** in the auto-switch view. Enable **Automatically sync all accounts to T3** and save. cswap adds named Claude providers for your own and borrowed accounts, updates their names/profiles, and removes its provider entries when accounts leave your cswap roster. Providers you configured manually are preserved.
+For automatic account discovery, open **Actions → T3 account sync** in the terminal dashboard, or press **i** in the auto-switch view. Enable **Automatically sync all accounts to T3** and save. cswap adds named Claude providers for your accounts, updates their names/profiles, and removes its provider entries when accounts leave your cswap roster. Providers you configured manually are preserved.
 
 The same setting is available from the CLI:
 
@@ -503,7 +227,7 @@ cswap t3 sync                      # keep syncing in this process; Ctrl-C to sto
 cswap t3 disable                   # stop automatic sync, keep existing providers
 ```
 
-Automatic sync runs while the terminal UI, auto-switch engine, menu bar app, or account sync service is running. By default it checks every 60 seconds; `cswap config set t3.intervalSeconds 30` changes that interval. `cswap t3 sync` also provides a standalone watcher. The toggle is off by default, and enabling it performs an immediate pass.
+Automatic sync runs while the terminal UI, auto-switch engine or menu bar app is running. By default it checks every 60 seconds; `cswap config set t3.intervalSeconds 30` changes that interval. `cswap t3 sync` also provides a standalone watcher. The toggle is off by default, and enabling it performs an immediate pass.
 
 The target is T3's watched `~/.t3/userdata/settings.json` file (or `$T3CODE_HOME/userdata/settings.json`). If T3 uses another data directory, enter its settings path in the modal or run `cswap t3 enable --settings-path /path/to/settings.json`. T3 must have created the file first. Changes are merged and written atomically, with retries for detected concurrent edits. Malformed settings or an unreadable cswap roster stop the pass rather than removing providers. No account tokens are copied into T3's settings.
 
@@ -591,7 +315,6 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 - Switches (manual and automatic) hold Claude Code's own credential locks while writing, so a swap never interleaves with a token refresh
 - Auto-switch freshens a target's token before activating it, and quarantines accounts whose refresh token has died (recover by re-adding it with `cswap add --slot N`, or by replacing its stored credentials from a known-good export — a plain `cswap import backup.cswap` replaces dead-token slots automatically)
 - Usage numbers refresh every few minutes — faster for an account being used or close to switching, slower for idle ones — keeping cswap comfortably inside Anthropic's rate limits however many dashboards you keep open on a machine. An age note like `· 6m ago` just means the next scheduled check hasn't come yet, not that something is stuck.
-- A team pool (optional) syncs pooled logins through a Supabase project every 30 s; see [Team pool](#team-pool-share-logins-with-teammates)
 
 ## Data locations
 
@@ -601,7 +324,7 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 | macOS | macOS Keychain | `~/.claude-swap-backup/` |
 | Linux / WSL | File-based (inside the backup directory, under `credentials/`) | `${XDG_DATA_HOME:-~/.local/share}/claude-swap/` |
 
-Session-mode profiles (`cswap run`) live under the backup directory in `sessions/`. Tool preferences (`settings.json`) and auto-switch state (`autoswitch_state.json` — cooldown and quarantined accounts; delete it to reset) live in the backup directory root, and the team pool's session, machine id and sync state (pool_session.json, machine_id, pool_state.json).
+Session-mode profiles (`cswap run`) live under the backup directory in `sessions/`. Tool preferences (`settings.json`) and auto-switch state (`autoswitch_state.json` — cooldown and quarantined accounts; delete it to reset) live in the backup directory root.
 
 On Linux/WSL, set `XDG_DATA_HOME` to override the default location.
 
@@ -687,68 +410,6 @@ Each account travels with its alias and its [rule](#account-rules--limits-and-pr
 The export file is plaintext JSON and, by default, carries only each account's own login — machine-shared MCP/plugin OAuth tokens and the device token stay on the source machine (`--full` keeps everything, for same-PC backups). If you need encryption, pipe through your tool of choice (e.g. `cswap export - | gpg -c > backup.gpg`).
 
 If an imported account is the one you're currently logged in as, activate the imported credentials with `cswap switch N --force` (a plain `switch` to the current account is a safe no-op and won't touch the import).
-
-### Team pool (share logins with teammates)
-
-A pool is a Supabase project that holds each member's Claude logins so a
-login rotated on any machine reaches every other machine before its copy
-dies. The admin sets it up once (see [`supabase/README.md`](supabase/README.md));
-after that, teammates sign themselves in with their work email and the team's
-pool code. No invites, no emails. The full walkthrough is the
-[Team pool guide](#team-pool-guide) below.
-
-```bash
-cswap pool login                     # once per machine: pool URL, anon key, email, pool code
-cswap add --pool                     # publish the login you are signed in with
-cswap pool share 2 --swap-limit 80 --hard-limit      # what borrowers may use of it: never ahead of my week
-cswap pool share 2 --swap-limit 80 --hard-limit 50   # ... or a fixed 50%
-cswap pool unshare 2                 # withdraw it
-cswap pool status                    # who you are, what is linked, what needs attention
-cswap sync --install-service         # macOS/Windows: keep syncing at login (else: cswap sync, or cswap auto / the TUI)
-cswap pool logout                    # drops the session and the borrowed accounts
-```
-
-#### How it works
-
-Every 30 s (`pool.pollIntervalSeconds`) a pass pushes any
-pooled login whose refresh token changed here and pulls newer ones from the
-pool. A push only lands if it is newer than what the pool holds, so a slow
-machine never overwrites a fresh rotation. The pass runs inside `cswap auto`,
-the TUI, the menu bar panel, and `cswap sync`.
-
-Borrowed accounts arrive as priority 2 with the owner's swap and hard
-limits; your own accounts stay priority 1. When the owner changes those
-limits (`cswap pool share` again), every machine that already holds the
-login follows on its next pass: a borrower who left the limits alone gets the
-new ones, tighter or looser; a borrower's own stricter `cswap rule` survives;
-anything looser than the owner allows is pulled back down. The pace flag
-follows the same rule, with "on" as the stricter state: an owner's pace
-reaches every borrower, a borrower's own pace survives, and a borrower's
-fixed number under an owner's pace means the stricter of the two at any
-moment. Taper is the mirror image, with "off" as the stricter state: an
-owner's taper reaches borrowers who left the limit alone, and a borrower
-who turns it off (`cswap rule N --no-taper`) keeps a fixed limit. Taper and
-pace are exclusive; setting one clears the other. Priority is always the
-borrower's own. When a login's refresh token dies
-for good (it lapsed, or a real logout), whichever machine notices flags it,
-and the owner sees "your account … needs re-login" on `cswap list` and in
-the dashboard. The owner logs in with Claude Code and runs `cswap add`; the
-fresh login flows to everyone. Until the owner does, other machines keep
-trying to refresh their copy on the usual schedule; each attempt fails the
-same way and is not reported again.
-
-Two machines refreshing the same login inside one interval still race; the
-loser recovers on its next pass. Set `autoswitch.deadTokenStrikes` to 2 or
-more on pooled machines so that lag never reads as a dead token. Limits are
-honoured by each teammate's cswap, not enforced by the server: anyone in the
-pool can read a shared login's token bytes.
-
-Remote Control is switched off on pooled machines: `cswap pool login` writes
-`disableRemoteControl: true` (and `remoteControlAtStartup: false`) into
-`~/.claude/settings.json`, which cswap never swaps between accounts. A Claude
-Code session started on a borrowed login would otherwise show up in, and be
-drivable from, the owner's claude.ai. `cswap pool status` and `cswap sync`
-warn if the keys are removed; `cswap pool logout` leaves them in place.
 
 ### JSON output for scripting
 

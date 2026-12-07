@@ -6,8 +6,8 @@ import time
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, VerticalScroll
-from textual.widgets import Button, DataTable, Footer, Input, ListView, Static
+from textual.containers import VerticalScroll
+from textual.widgets import DataTable, Footer, Input, ListView, Static
 
 from claude_swap import oauth, recommend
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
@@ -17,16 +17,11 @@ from claude_swap.tui.theme import Palette
 from claude_swap.tui.widgets import account_card_text, best_pick, pick_reason
 
 
-def visible_accounts(
-    snap: AccountsSnapshot, scope: str, search: str
-) -> list[AccountSnapshot]:
-    """Ownership and sharing overlap: your shared accounts belong in both."""
+def visible_accounts(snap: AccountsSnapshot, search: str) -> list[AccountSnapshot]:
     query = search.strip().casefold()
     return [
         acc for acc in snap.accounts
-        if (scope != "mine" or acc.is_mine)
-        and (scope != "shared" or acc.is_shared)
-        and (not query or query in " ".join(
+        if (not query or query in " ".join(
             (acc.number, acc.alias, acc.email, acc.org_name)
         ).casefold())
     ]
@@ -69,7 +64,6 @@ class BrowserDashboardScreen(DashboardScreen):
 
     def __init__(self) -> None:
         super().__init__()
-        self.scope = "all"
         self._visible: list[AccountSnapshot] = []
         self._selected_number: str | None = None
         self._row_keys: list[str] = []
@@ -77,10 +71,6 @@ class BrowserDashboardScreen(DashboardScreen):
     def compose(self) -> ComposeResult:
         yield Static("cswap", id="browser-heading")
         yield Static("Loading accounts…", id="browser-summary", markup=False)
-        with Horizontal(id="account-scopes"):
-            yield Button("All accounts", id="scope-all", variant="primary")
-            yield Button("Your accounts", id="scope-mine")
-            yield Button("Shared accounts", id="scope-shared")
         yield Input(placeholder="Search name, email, organization or account number", id="account-search")
         yield DataTable(id="account-table", cursor_type="row", zebra_stripes=True,
                         cursor_foreground_priority="css", cursor_background_priority="css")
@@ -93,7 +83,7 @@ class BrowserDashboardScreen(DashboardScreen):
 
     async def on_mount(self) -> None:
         table = self.query_one(DataTable)
-        for name, width in (("Account", 28), ("Owner", 6), ("Sharing", 12),
+        for name, width in (("Account", 28),
                             (f"{oauth.PRIMARY_MODEL} used · resets", 19),
                             ("7d used · resets", 16),
                             ("Status", 28)):
@@ -111,11 +101,9 @@ class BrowserDashboardScreen(DashboardScreen):
         snap = self.app.snapshot
         if snap is None:
             return
-        mine = sum(acc.is_mine for acc in snap.accounts)
-        shared = sum(acc.is_shared for acc in snap.accounts)
         active = next((acc for acc in snap.accounts if acc.is_active), None)
         login = (active.alias or active.email) if active else "no managed login"
-        summary = f"{mine} yours · {shared} shared · Active: {login}"
+        summary = f"{len(snap.accounts)} accounts · Active: {login}"
         now = time.time()
         picked, outlooks = best_pick(self.app, snap, now)
         pick = next((acc for acc in snap.accounts if acc.number == picked), None)
@@ -129,16 +117,11 @@ class BrowserDashboardScreen(DashboardScreen):
         if self.app.refresh_status:
             summary += f" · {self.app.refresh_status}"
         self.query_one("#browser-summary", Static).update(summary)
-        for scope, count in (("all", len(snap.accounts)), ("mine", mine), ("shared", shared)):
-            name = {"all": "All", "mine": "Yours", "shared": "Shared"}[scope]
-            button = self.query_one(f"#scope-{scope}", Button)
-            button.label = f"{name} ({count})"
-            button.variant = "primary" if scope == self.scope else "default"
 
     def _on_snapshot(self, snap: AccountsSnapshot | None) -> None:
         if snap is None:
             return
-        self._visible = visible_accounts(snap, self.scope, self.query_one(Input).value)
+        self._visible = visible_accounts(snap, self.query_one(Input).value)
         table = self.query_one(DataTable)
         keys = [acc.number for acc in self._visible]
         selected = self._selected_number
@@ -153,13 +136,8 @@ class BrowserDashboardScreen(DashboardScreen):
             name = f"{'●' if acc.is_active else ' '} {acc.number}  {acc.alias or acc.email}"
             if acc.alias:
                 name += f" · {acc.email}"
-            sharing = "Shared" if acc.is_shared else "Private"
-            if acc.pool_account_id and acc.pool_owned and acc.pool_shared is None:
-                sharing = "Sync pending"
             cells = (
                 Text(name, style=palette.accent if acc.is_active else palette.foreground),
-                "Yours" if acc.is_mine else "Team",
-                sharing,
                 self._usage_cell(acc, oauth.PRIMARY_MODEL, palette, now),
                 self._usage_cell(acc, "seven_day", palette, now),
                 Text("★ Best pick", style=f"bold {palette.sev_ok}")
@@ -182,9 +160,7 @@ class BrowserDashboardScreen(DashboardScreen):
         empty.display = not keys
         empty.update(
             "No accounts match this search." if self.query_one(Input).value.strip()
-            else {"all": "No accounts yet. Open Actions to add an account or connect shared accounts.",
-                  "mine": "You have no accounts of your own yet. Open Actions to add one.",
-                  "shared": "No shared accounts yet. Open Actions to connect sharing or share one of yours."}[self.scope]
+            else "No accounts yet. Open Actions to add an account."
         )
         self._update_summary()
         self._update_detail()
@@ -263,12 +239,6 @@ class BrowserDashboardScreen(DashboardScreen):
     def on_input_submitted(self, event: Input.Submitted) -> None:
         self.query_one(DataTable).focus()
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id and event.button.id.startswith("scope-"):
-            self.scope = event.button.id.removeprefix("scope-")
-            self._on_snapshot(self.app.snapshot)
-            self.query_one(DataTable).focus()
-
     def _root_entries(self) -> MenuEntries:
         acc = self._selected()
         entries: MenuEntries = []
@@ -280,15 +250,10 @@ class BrowserDashboardScreen(DashboardScreen):
             ])
             if acc.kind != "api_key":
                 entries.append(("Set up this account in T3…", f"t3:{acc.number}"))
-            if acc.is_mine:
-                entries.append(("Manage sharing for this account…", f"pool-share:{acc.number}"))
-                if acc.pool_account_id:
-                    entries.append(("Withdraw account from shared pool…", f"pool-withdraw:{acc.number}"))
             entries.append(("Remove selected account locally…", f"remove:{acc.number}"))
         entries.extend([
             ("Add your account…", "add-menu"),
             ("Auto-switch view", "auto"),
-            ("Sharing connection & sync…", "connection-menu"),
             ("T3 account sync…", "t3-settings"),
             ("Theme…", "theme-menu"),
             ("Quit", "quit"),
@@ -303,23 +268,8 @@ class BrowserDashboardScreen(DashboardScreen):
             self.app.prepare_t3_account(action_id.split(":", 1)[1])
         elif action_id == "t3-settings":
             self.app.action_t3_settings()
-        elif action_id == "connection-menu":
-            await self._push_menu("sharing & sync", self._connection_entries())
-        elif action_id.startswith("pool-share:") and not self.app.pool_logged_in():
-            self.app.notify("Connect sharing first under Sharing connection & sync", severity="warning")
         else:
             await super()._dispatch(action_id)
-
-    def _connection_entries(self) -> MenuEntries:
-        if not self.app.pool_logged_in():
-            return [("Connect shared accounts…", "pool-login"), ("← back", "back")]
-        return [
-            ("Connection status", "pool-status"),
-            ("Sync accounts now", "pool-sync"),
-            ("Apply shared-account switching defaults", "pool-defaults"),
-            ("Disconnect…", "pool-logout-menu"),
-            ("← back", "back"),
-        ]
 
     def action_open_switch(self) -> None:
         acc = self._selected()

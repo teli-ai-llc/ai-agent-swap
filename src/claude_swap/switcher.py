@@ -126,6 +126,18 @@ _FETCH_STAGGER_S = 0.25
 # an age note there would be permanent noise.
 _USAGE_AGE_NOTE_S = poll_policy.SERVE_TTL_S
 
+# Slot-record keys that older versions wrote to ``sequence.json`` and nothing
+# reads any more (see ``_get_sequence_data``).
+_RETIRED_ACCOUNT_KEYS = (
+    "poolAccountId",
+    "poolOwned",
+    "poolShared",
+    "poolShareSwapLimit",
+    "poolShareHardLimit",
+    "poolShareHardPace",
+    "poolShareHardTaper",
+)
+
 
 def _pace_marker(window: dict, fetched_at: float | None) -> str:
     """"  (ahead of pace)" when a weekly window is meaningfully ahead of pace, else ""."""
@@ -1784,9 +1796,6 @@ class ClaudeAccountSwitcher:
                     alias=alias,
                     disabled=self._disabled_from_data(seq_data, n),
                     rule=rule_from_record(seq_data.get("accounts", {}).get(n)),
-                    pool_account_id=seq_data.get("accounts", {}).get(n, {}).get("poolAccountId"),
-                    pool_owned=bool(seq_data.get("accounts", {}).get(n, {}).get("poolOwned")),
-                    pool_shared=seq_data.get("accounts", {}).get(n, {}).get("poolShared"),
                 )
             )
         return AccountsSnapshot(
@@ -1995,39 +2004,6 @@ class ClaudeAccountSwitcher:
     def account_rule(self, account_num: str) -> AccountRule:
         data = self._get_sequence_data() or {}
         return rule_from_record((data.get("accounts") or {}).get(str(account_num)))
-
-    def slot_pool_info(self, num: str) -> tuple[str | None, bool]:
-        """``(poolAccountId, poolOwned)`` for a slot; ``(None, False)`` when the
-        slot is purely local or unknown."""
-        data = self._get_sequence_data() or {}
-        record = (data.get("accounts") or {}).get(str(num)) or {}
-        account_id = record.get("poolAccountId")
-        if not isinstance(account_id, str) or not account_id:
-            return None, False
-        return account_id, bool(record.get("poolOwned"))
-
-    def set_slot_pool_info(self, num: str, account_id: str | None, owned: bool, *, shared: bool | None = None) -> None:
-        """Link (or unlink, with ``account_id=None``) a slot to a pool row."""
-        with FileLock(self.lock_file):
-            data = self._get_sequence_data() or {}
-            record = (data.get("accounts") or {}).get(str(num))
-            if record is None:
-                raise AccountNotFoundError(f"no account in slot {num}")
-            if account_id:
-                record["poolAccountId"] = account_id
-                record["poolOwned"] = bool(owned)
-                if shared is not None:
-                    record["poolShared"] = shared
-            else:
-                record.pop("poolAccountId", None)
-                record.pop("poolOwned", None)
-                record.pop("poolShared", None)
-                # what the owner last allowed (pool/sync.py) means nothing unlinked
-                record.pop("poolShareSwapLimit", None)
-                record.pop("poolShareHardLimit", None)
-                record.pop("poolShareHardPace", None)
-            data["lastUpdated"] = get_timestamp()
-            self._write_json(self.sequence_file, data)
 
     def set_account_rule(
         self,
@@ -3102,8 +3078,16 @@ class ClaudeAccountSwitcher:
             with strict: ConfigError, backup unchanged
 
         Guarding each caller was the alternative and it is 27 edits that the
-        28th forgets. This is the reader; the distinction belongs here."""
-        return self._read_json(self.sequence_file, strict=True)
+        28th forgets. This is the reader; the distinction belongs here.
+
+        Slot-record keys of retired features are dropped here, so they are
+        ignored on read and left out of the next write."""
+        data = self._read_json(self.sequence_file, strict=True)
+        for record in ((data or {}).get("accounts") or {}).values():
+            if isinstance(record, dict):
+                for key in _RETIRED_ACCOUNT_KEYS:
+                    record.pop(key, None)
+        return data
 
     def _get_next_account_number(self) -> int:
         """Get next account number."""
@@ -3649,7 +3633,7 @@ class ClaudeAccountSwitcher:
         slot: int | None = None,
         assume_yes: bool = False,
         alias: str | None = None,
-    ) -> str | None:
+    ) -> None:
         """Add current account to managed accounts.
 
         Args:
@@ -3661,10 +3645,6 @@ class ClaudeAccountSwitcher:
                   confirmation UI, e.g. the TUI, confirm before calling).
             alias: Optional short display alias to set on this account.
                   When omitted, an existing alias on the slot is preserved.
-
-        Returns:
-            The slot number filled, as a string. ``None`` if a prompt was
-            declined or interrupted.
         """
         self._refuse_session_shell()
         self._setup_directories()
@@ -3879,10 +3859,6 @@ class ClaudeAccountSwitcher:
 
         # Update sequence.json
         data = self._get_sequence_data()
-        prior_pool = (data.get("accounts", {}).get(account_num) or {})
-        carried_pool = {
-            k: prior_pool[k] for k in ("poolAccountId", "poolOwned", "poolShared") if k in prior_pool
-        } if prior_pool.get("email") == current_email else {}
         data["accounts"][account_num] = {
             "email": current_email,
             "uuid": account_uuid,
@@ -3890,7 +3866,6 @@ class ClaudeAccountSwitcher:
             "organizationName": organization_name,
             "added": get_timestamp(),
         }
-        data["accounts"][account_num].update(carried_pool)
         carried_alias = alias if alias is not None else existing_alias
         if carried_alias:
             data["accounts"][account_num]["alias"] = carried_alias
@@ -3906,7 +3881,6 @@ class ClaudeAccountSwitcher:
         if migrate_from:
             print(f"{dimmed(f'Moved from slot {migrate_from} → {slot}')}")
         print(f"{accent('Added')} Account {account_num}: {current_email} {muted(f'[{tag}]')}")
-        return account_num
 
     def add_account_from_token(
         self,
@@ -4116,13 +4090,11 @@ class ClaudeAccountSwitcher:
             f"{muted('[personal]')} {muted(f'(from {source_label})')}"
         )
 
-    def remove_account(self, identifier: str, assume_yes: bool = False, quiet: bool = False) -> None:
+    def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
         """Remove account from managed accounts.
 
         When ``assume_yes`` is True the confirmation prompt is skipped (used by
-        the TUI, which collects confirmation before calling). When ``quiet`` is
-        True every print/warning is skipped (used by background callers, e.g.
-        the pool sync loop, that must not print from a non-main thread).
+        the TUI, which collects confirmation before calling).
         """
         self._refuse_session_shell()
         if not self.sequence_file.exists():
@@ -4146,20 +4118,18 @@ class ClaudeAccountSwitcher:
                     if acc.get("email") == identifier
                 ]
                 if len(matches) > 1:
-                    if not quiet:
-                        print(f"Multiple accounts found for '{identifier}':")
-                        for num in matches:
-                            acc = data["accounts"][num]
-                            tag = self._get_display_tag(
-                                acc.get("email", ""),
-                                acc.get("organizationName", ""),
-                                acc.get("organizationUuid", ""),
-                            )
-                            print(f"  {num}: {identifier} {muted(f'[{tag}]')}")
+                    print(f"Multiple accounts found for '{identifier}':")
+                    for num in matches:
+                        acc = data["accounts"][num]
+                        tag = self._get_display_tag(
+                            acc.get("email", ""),
+                            acc.get("organizationName", ""),
+                            acc.get("organizationUuid", ""),
+                        )
+                        print(f"  {num}: {identifier} {muted(f'[{tag}]')}")
                     choice = input("Enter account number to remove: ").strip()
                     if not choice.isdigit() or choice not in matches:
-                        if not quiet:
-                            print(dimmed("Cancelled"))
+                        print(dimmed("Cancelled"))
                         return
                     identifier = choice
 
@@ -4182,7 +4152,7 @@ class ClaudeAccountSwitcher:
         # _delete_account_files re-checks as a safety net for all paths.
         self._ensure_no_live_session(account_num, email, "--remove-account")
 
-        if str(active_account) == account_num and not quiet:
+        if str(active_account) == account_num:
             warning(f"Warning: Account-{account_num} ({email}) is currently active")
 
         if not assume_yes:
@@ -4191,8 +4161,7 @@ class ClaudeAccountSwitcher:
                 f"Account-{account_num} ({email})? [y/N] "
             )
             if confirm.lower() != "y":
-                if not quiet:
-                    print(dimmed("Cancelled"))
+                print(dimmed("Cancelled"))
                 return
 
         # Remove backup files
@@ -4205,8 +4174,7 @@ class ClaudeAccountSwitcher:
 
         self._write_json(self.sequence_file, data)
         self._logger.info(f"Removed account {account_num}: {email}")
-        if not quiet:
-            print(f"{accent('Removed')} Account-{account_num} ({email})")
+        print(f"{accent('Removed')} Account-{account_num} ({email})")
 
         self._prune_mappings(email, account_info.get("organizationUuid", ""))
 

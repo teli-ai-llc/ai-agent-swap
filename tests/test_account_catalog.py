@@ -16,59 +16,37 @@ def payload():
     ]}
 
 
-RECORDS = {
-    "2": {"poolAccountId": "owned", "poolOwned": True, "poolShared": True},
-    "3": {"poolAccountId": "team", "poolOwned": False, "poolShared": True},
-    "4": {"poolAccountId": "private", "poolOwned": True, "poolShared": False},
-}
-
-
-def test_filters_preserve_active_identity_and_do_not_mutate_payload():
+def test_search_filters_without_mutating_payload():
     original = payload()
-    filtered = account_catalog(original, RECORDS, scope="shared")
-    assert [row["number"] for row in filtered["accounts"]] == [2, 3]
+    filtered = account_catalog(original, search=" WORK ")
+    assert [row["number"] for row in filtered["accounts"]] == [2]
     assert filtered["activeAccountNumber"] == 1
-    assert filtered["accounts"][0]["ownership"] == "mine"
-    assert filtered["accounts"][1]["ownership"] == "team"
-    assert "ownership" not in original["accounts"][1]
-    mine = account_catalog(original, RECORDS, scope="mine", search=" WORK ")
-    assert [row["number"] for row in mine["accounts"]] == [2]
+    assert len(original["accounts"]) == 4
+    assert [row["number"] for row in account_catalog(original)["accounts"]] == [1, 2, 3, 4]
 
 
 @pytest.mark.parametrize("json_mode", [True, False])
-def test_cli_scope_and_compact_listing(monkeypatch, capsys, json_mode):
+def test_cli_search_and_compact_listing(monkeypatch, capsys, json_mode):
     switcher = MagicMock()
     switcher.list_accounts.return_value = payload()
-    switcher._get_sequence_data.return_value = {"accounts": RECORDS}
     switcher.best_pick.return_value = (None, {})
     monkeypatch.setattr(cli, "ClaudeAccountSwitcher", lambda **kwargs: switcher)
     monkeypatch.setattr("claude_swap.update_check.check_for_update", lambda _: None)
-    monkeypatch.setattr(sys, "argv", ["cswap", "list", "--scope", "shared", "--compact"] + (["--json"] if json_mode else []))
+    monkeypatch.setattr(sys, "argv", ["cswap", "list", "--search", "user3", "--compact"] + (["--json"] if json_mode else []))
     cli.main()
     out = capsys.readouterr().out
     if json_mode:
-        assert [row["number"] for row in json.loads(out)["accounts"]] == [2, 3]
+        assert [row["number"] for row in json.loads(out)["accounts"]] == [3]
     else:
-        assert "user2@example.com" in out and "user3@example.com" in out
-        assert "user1@example.com" not in out and "user4@example.com" not in out
+        assert "user3@example.com" in out
+        assert "user1@example.com" not in out and "user2@example.com" not in out
 
 
 def test_filters_rejected_for_switch(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["cswap", "switch", "--scope", "mine"])
+    monkeypatch.setattr(sys, "argv", ["cswap", "switch", "--search", "work"])
     with pytest.raises(SystemExit) as error:
         cli.main()
     assert error.value.code == 2
-
-
-@pytest.mark.parametrize("command, target", [("connect", "login"), ("disconnect", "logout"),
-                                             ("sharing", "status"), ("share", "share"), ("unshare", "unshare")])
-def test_integrated_sharing_commands_use_existing_pool_operations(monkeypatch, command, target):
-    calls = []
-    monkeypatch.setattr("claude_swap.pool.cli.pool_command", calls.append)
-    tail = ["2"] if command in ("share", "unshare") else []
-    monkeypatch.setattr(sys, "argv", ["cswap", command, *tail])
-    cli.main()
-    assert calls == [[target, *tail]]
 
 
 def test_compact_listing_shows_countdowns_and_the_best_pick(monkeypatch, capsys):
@@ -86,7 +64,6 @@ def test_compact_listing_shows_countdowns_and_the_best_pick(monkeypatch, capsys)
     }
     switcher = MagicMock()
     switcher.list_accounts.return_value = data
-    switcher._get_sequence_data.return_value = {"accounts": RECORDS}
     outlook = recommend.Outlook(40.0, 40.0, None, 1.3, "7d", None)
     switcher.best_pick.return_value = ("3", {"3": outlook})
     switcher.account_email.return_value = "user3@example.com"

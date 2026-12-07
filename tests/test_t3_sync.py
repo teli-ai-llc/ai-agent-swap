@@ -26,8 +26,8 @@ def environment(tmp_path):
     }}))
     set_setting(backup, "t3.settingsPath", str(target))
     records = {"1": {"email": "personal@example.com", "uuid": "uuid-1"},
-               "2": {"email": "work@example.com", "uuid": "uuid-2", "alias": "work", "poolOwned": True},
-               "3": {"email": "team@example.com", "uuid": "uuid-3", "poolOwned": False}}
+               "2": {"email": "work@example.com", "uuid": "uuid-2", "alias": "work"},
+               "3": {"email": "team@example.com", "uuid": "uuid-3"}}
     sequence = backup / "sequence.json"
     sequence.write_text(json.dumps({"accounts": records}))
     switcher = SimpleNamespace(backup_dir=backup, sequence_file=sequence,

@@ -888,9 +888,9 @@ Defaults live in settings.json in the backup root; flags override them.
     args = parser.parse_args(argv)
 
     from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent
-    from claude_swap.pool.sync import run_pass_quietly
     from claude_swap.printer import accent, yellowed
     from claude_swap.settings import load_settings, merged_with_cli
+    from claude_swap.t3_sync import run_auto_sync_quietly
 
     def jsonl_emit(event: AutoSwitchEvent) -> None:
         print(json.dumps(event.to_json()), flush=True)
@@ -919,7 +919,7 @@ Defaults live in settings.json in the backup root; flags override them.
             settings,
             jsonl_emit if args.json else human_emit,
             dry_run=args.dry_run,
-            pre_tick=lambda: run_pass_quietly(switcher),
+            pre_tick=lambda: run_auto_sync_quietly(switcher),
         )
 
         if args.once:
@@ -1289,20 +1289,6 @@ def main() -> None:
     if argv and argv[0] == "move":
         _move_command(argv[1:])
         return
-    sharing_commands = {"connect": "login", "disconnect": "logout", "share": "share",
-                        "unshare": "unshare", "sharing": "status"}
-    if argv and argv[0] in sharing_commands:
-        from claude_swap.pool.cli import pool_command
-        pool_command([sharing_commands[argv[0]], *argv[1:]])
-        return
-    if argv and argv[0] == "pool":
-        from claude_swap.pool.cli import pool_command
-        pool_command(argv[1:])
-        return
-    if argv and argv[0] == "sync":
-        from claude_swap.pool.cli import sync_command
-        sync_command(argv[1:])
-        return
 
     # Bare `cswap` in an interactive terminal opens the TUI dashboard (like
     # lazygit/k9s). TTY-gated on both ends so scripts and pipes keep getting
@@ -1345,12 +1331,6 @@ Commands:
   %(prog)s move <a> <slot>            assign an account to a slot (swaps if taken)
   %(prog)s auto                       auto-switch when nearing rate limits
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
-  %(prog)s connect                    connect your shared accounts
-  %(prog)s disconnect                 disconnect account sharing
-  %(prog)s sharing                    show account-sharing connection status
-  %(prog)s share <num|email>          manage an account's sharing and limits
-  %(prog)s unshare <num|email>        withdraw an account from syncing
-  %(prog)s sync [--once]              push/pull pool logins (also --install-service on macOS)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
@@ -1385,7 +1365,6 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
 
     # Version and debug flags (outside mutually exclusive group)
     parser.add_argument("--compact", action="store_true", help="With list: one row per account")
-    parser.add_argument("--scope", choices=["all", "mine", "shared"], help="With list: filter account ownership / sharing")
     parser.add_argument("--search", help="With list: search account name, email or organization")
     parser.add_argument(
         "--version",
@@ -1434,14 +1413,6 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         type=int,
         metavar="NUM",
         help="Specify slot number when adding account (use with 'add' or 'add-token')",
-    )
-    parser.add_argument(
-        "--pool", dest="pool_choice", action="store_true", default=None,
-        help="With 'add': publish the account to the team pool without asking",
-    )
-    parser.add_argument(
-        "--no-pool", dest="pool_choice", action="store_false",
-        help="With 'add': never offer to publish",
     )
     parser.add_argument(
         "--email",
@@ -1619,9 +1590,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.token_status and not args.list:
         parser.error("--token-status can only be used with 'list'")
 
-    catalog_requested = args.compact or args.scope is not None or args.search is not None
+    catalog_requested = args.compact or args.search is not None
     if catalog_requested and not args.list:
-        parser.error("--compact, --scope and --search can only be used with 'list'")
+        parser.error("--compact and --search can only be used with 'list'")
     if catalog_requested and args.token_status:
         parser.error("Use 'list --token-status' without compact listing filters for token diagnostics")
 
@@ -1698,10 +1669,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 sys.exit(1)
 
         if args.add_account:
-            added = switcher.add_account(slot=args.slot, alias=args.alias)
-            if added is not None:
-                from claude_swap.pool.cli import maybe_publish_after_add
-                maybe_publish_after_add(switcher, added, args.pool_choice)
+            switcher.add_account(slot=args.slot, alias=args.alias)
             _offer_panel(switcher.backup_dir)
         elif args.add_token is not None:
             switcher.add_account_from_token(
@@ -1722,10 +1690,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             )
             if catalog_requested and payload is not None:
                 from claude_swap.account_catalog import account_catalog, print_catalog
-                payload = account_catalog(
-                    payload, (switcher._get_sequence_data() or {}).get("accounts", {}),
-                    scope=args.scope or "all", search=args.search or "",
-                )
+                payload = account_catalog(payload, search=args.search or "")
                 from claude_swap import recommend
                 picked, outlooks = switcher.best_pick(
                     *(getattr(switcher, "_last_list_pass", None) or ())
@@ -1739,12 +1704,6 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 if not args.json:
                     print_catalog(payload)
                     payload = None
-            from claude_swap.pool.sync import attention_lines, load_state
-            if args.json and payload is not None:
-                payload["poolAttention"] = load_state(switcher.backup_dir).get("attention", [])
-            elif not args.json:
-                for line in attention_lines(switcher.backup_dir):
-                    warning(f"  ⚠ {line}")
         elif args.switch:
             from claude_swap.settings import load_settings, parse_model_names
 

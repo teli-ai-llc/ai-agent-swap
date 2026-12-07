@@ -1,6 +1,5 @@
-"""Account browser workflows, including ownership, large rosters and search."""
+"""Account browser workflows, including large rosters and search."""
 
-import dataclasses
 import time
 
 import pytest
@@ -17,19 +16,17 @@ from tests.test_tui import FakeSwitcher, make_account, settle
 def roster():
     return [
         make_account(1, active=True, alias="personal"),
-        dataclasses.replace(make_account(2, alias="work"),
-                            pool_account_id="mine", pool_owned=True, pool_shared=True),
-        dataclasses.replace(make_account(3, alias="team"), pool_account_id="borrowed", pool_shared=True),
-        dataclasses.replace(make_account(4), pool_account_id="private", pool_owned=True, pool_shared=False),
+        make_account(2, alias="work"),
+        make_account(3, alias="team"),
+        make_account(4),
     ]
 
 
-def test_ownership_and_sharing_are_independent():
+def test_search_matches_alias_email_and_number():
     snap = AccountsSnapshot("1", tuple(roster()), time.time())
-    assert [a.number for a in visible_accounts(snap, "mine", "")] == ["1", "2", "4"]
-    assert [a.number for a in visible_accounts(snap, "shared", "")] == ["2", "3"]
-    assert [a.number for a in visible_accounts(snap, "all", " WORK ")] == ["2"]
-    assert visible_accounts(snap, "mine", "team") == []
+    assert [a.number for a in visible_accounts(snap, "")] == ["1", "2", "3", "4"]
+    assert [a.number for a in visible_accounts(snap, " WORK ")] == ["2"]
+    assert visible_accounts(snap, "nobody") == []
 
 
 @pytest.mark.asyncio
@@ -51,14 +48,12 @@ async def test_large_roster_keeps_details_and_navigation_visible(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_scope_search_and_empty_results(tmp_path):
+async def test_search_and_empty_results(tmp_path):
     app = CswapApp(FakeSwitcher(roster(), tmp_path))
     async with app.run_test(size=(100, 32)) as pilot:
         await settle(pilot)
-        await pilot.click("#scope-shared")
         table = app.screen.query_one(DataTable)
-        assert table.row_count == 2
-        assert app.screen._selected_number == "2"
+        assert table.row_count == 4
         await pilot.press("/")
         await pilot.press("t", "e", "a", "m")
         assert app.screen.query_one(Input).value == "team"
@@ -68,26 +63,22 @@ async def test_scope_search_and_empty_results(tmp_path):
         assert table.row_count == 0
         assert "No accounts match" in app.screen.query_one("#browser-empty", Static).render().plain
         await pilot.press("escape")
-        assert table.row_count == 2
+        assert table.row_count == 4
         assert table.has_focus
 
 
 @pytest.mark.asyncio
-async def test_context_actions_respect_ownership(tmp_path):
+async def test_context_actions_follow_the_selected_account(tmp_path):
     app = CswapApp(FakeSwitcher(roster(), tmp_path))
     async with app.run_test(size=(100, 32)) as pilot:
         await settle(pilot)
         await pilot.press("m")
         menu = app.screen.query_one(ListView)
         ids = [item.action_id for item in menu.query(MenuItem)]
-        assert "pool-share:1" in ids
-        assert "connection-menu" in ids
-        assert "pool-menu" not in ids
+        assert "select:1" in ids and "remove:1" in ids
         await pilot.press("escape", "down", "down", "m")
         ids = [item.action_id for item in menu.query(MenuItem)]
-        assert "pool-share:3" not in ids
-        assert "pool-withdraw:3" not in ids
-        assert "remove:3" in ids
+        assert "select:3" in ids and "remove:3" in ids
 
 
 @pytest.mark.asyncio
@@ -117,7 +108,7 @@ async def test_delete_requires_confirmation_and_removes_selected_account(tmp_pat
         await pilot.press("down", "delete")
         assert isinstance(app.screen, ConfirmModal)
         body = app.screen.query_one(".modal-body", Static).render().plain
-        assert "shared pool" in body and "Withdraw" in body
+        assert "Remove account 2" in body
         await pilot.press("n")
         assert not any(call[0] == "remove" for call in fake.calls)
         await pilot.press("delete", "y")
@@ -152,20 +143,26 @@ async def test_compact_terminal_remains_usable(tmp_path, size):
         assert ("switch_to", "2") in app.switcher.calls
 
 
-def test_snapshot_reads_pool_ownership_and_shared_flag(temp_home, mock_claude_config, monkeypatch):
+def test_old_pool_keys_are_ignored_and_dropped_on_the_next_write(
+    temp_home, mock_claude_config, monkeypatch
+):
+    import json
+
     from claude_swap.switcher import ClaudeAccountSwitcher
     switcher = ClaudeAccountSwitcher()
     monkeypatch.setattr(switcher, "_read_capture_credentials", lambda: '{"claudeAiOauth":{"accessToken":"test-token"}}')
     switcher.add_account()
-    switcher.set_slot_pool_info("1", "account-id", True, shared=True)
+    data = json.loads(switcher.sequence_file.read_text())
+    data["accounts"]["1"].update(
+        poolAccountId="account-id", poolOwned=False, poolShared=True, poolShareSwapLimit=80
+    )
+    switcher.sequence_file.write_text(json.dumps(data))
     account = switcher.accounts_snapshot(fetch=set()).accounts[0]
-    assert account.is_mine and account.is_shared
-    switcher.set_slot_pool_info("1", "account-id", True, shared=False)
-    account = switcher.accounts_snapshot(fetch=set()).accounts[0]
-    assert account.is_mine and not account.is_shared
-    switcher.set_slot_pool_info("1", None, False)
-    account = switcher.accounts_snapshot(fetch=set()).accounts[0]
-    assert account.is_mine and account.pool_shared is None
+    assert account.number == "1" and account.switchable
+    switcher.set_alias("1", "borrowed")
+    record = json.loads(switcher.sequence_file.read_text())["accounts"]["1"]
+    assert record["alias"] == "borrowed"
+    assert not any(key.startswith("pool") for key in record)
 
 
 def _usage_entry(pct5, pct7, hours7, *, age=0.0):
@@ -197,17 +194,16 @@ async def test_table_shows_the_fable_and_seven_day_limits_only(tmp_path):
         table = app.screen.query_one(DataTable)
         labels = [column.label.plain for column in table.columns.values()]
         assert labels == [
-            "Account", "Owner", "Sharing",
-            "Fable used · resets", "7d used · resets", "Status",
+            "Account", "Fable used · resets", "7d used · resets", "Status",
         ]
         # every header fits its column: nothing is cut off
         assert all(
             len(column.label.plain) <= column.width for column in table.columns.values()
         )
         first = [str(getattr(cell, "plain", cell)) for cell in table.get_row("1")]
-        assert first[3].startswith("42% · ") and first[4].startswith("18% · ")
+        assert first[1].startswith("42% · ") and first[2].startswith("18% · ")
         second = [str(getattr(cell, "plain", cell)) for cell in table.get_row("2")]
-        assert second[3] == "—" and second[4].startswith("61% · ")
+        assert second[1] == "—" and second[2].startswith("61% · ")
         # the old reading's 5-hour 33% is nowhere on screen
         assert not any("33%" in cell for cell in first + second)
 

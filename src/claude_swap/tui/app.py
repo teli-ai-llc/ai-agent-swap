@@ -23,7 +23,7 @@ from claude_swap import printer
 from claude_swap.models import AccountsSnapshot
 from claude_swap.snapshot_source import account_identity
 from claude_swap.settings import (
-    load_pool_settings, load_settings, load_ui_settings, parse_model_names, set_setting,
+    load_settings, load_ui_settings, parse_model_names, set_setting,
 )
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui.autoview import AutoScreen
@@ -33,10 +33,6 @@ from claude_swap.tui.modals import (
     AddTokenModal,
     ConfirmModal,
     OutputModal,
-    PoolLoginForm,
-    PoolLoginModal,
-    PoolShareForm,
-    PoolShareModal,
     RuleForm,
     RuleModal,
     TokenForm,
@@ -198,8 +194,8 @@ class CswapApp(App):
         self, generation: int, lane: str, full: bool, store_only: bool
     ) -> None:
         if lane == "normal" and not store_only:
-            from claude_swap.pool.sync import run_pass_quietly
-            run_pass_quietly(self.switcher)
+            from claude_swap.t3_sync import run_auto_sync_quietly
+            run_auto_sync_quietly(self.switcher)
         snap = self.source.take(full=full, store_only=store_only)
         self.call_from_thread(self._apply_snapshot, generation, lane, snap)
 
@@ -249,13 +245,6 @@ class CswapApp(App):
             elapsed = now - self._normal_started_at
             if elapsed >= self.POLL_INTERVAL_S:
                 parts.append(f"refreshing {format_duration(elapsed)}")
-        from claude_swap.pool.sync import attention_lines
-        try:  # a status note must never take the app down
-            notes = attention_lines(self.switcher.backup_dir, now)
-        except Exception:
-            notes = []
-        if notes:
-            parts.insert(0, notes[0])
         self.refresh_status = " · ".join(parts)
 
     def request_refresh(self, *, full: bool = False) -> None:
@@ -405,16 +394,8 @@ class CswapApp(App):
         )
 
     def confirm_remove(self, number: str, email: str) -> None:
-        account = next((a for a in (self.snapshot.accounts if self.snapshot else ())
-                        if a.number == number), None)
         message = (f"Remove account {number} ({email})?\n\n"
                    "Its stored credentials and config backup are deleted from this machine.")
-        if account and account.pool_account_id:
-            message += "\n\nIt remains in the shared pool and may return when the pool updates."
-            if account.is_mine:
-                message += " Withdraw it from the shared pool first to remove it from syncing."
-            else:
-                message += " Only its owner can withdraw it from the shared pool."
         self.push_screen(
             ConfirmModal(
                 message,
@@ -460,249 +441,6 @@ class CswapApp(App):
                 priority=form.priority,
             )
         self._start_action(f"Rules for account {number}", fn)
-
-    # -- pool -------------------------------------------------------------------
-    # Every ``claude_swap.pool.*`` import below lives inside its method so a
-    # machine with no pool never imports the pool's network/client code on
-    # the hot path (menu render, snapshot poll).
-
-    def pool_logged_in(self) -> bool:
-        from claude_swap.pool.cli import pool_logged_in as _pool_logged_in
-
-        return _pool_logged_in(self.switcher)
-
-    def action_pool_login(self) -> None:
-        settings = load_pool_settings(self.switcher.backup_dir)
-        self.push_screen(
-            PoolLoginModal(settings.url, settings.anon_key), self._on_pool_login_form
-        )
-
-    def _on_pool_login_form(self, form: PoolLoginForm | None) -> None:
-        if form is None:
-            return
-
-        def do_login() -> None:
-            from claude_swap.pool.cli import describe_report, login_pool
-
-            result = login_pool(
-                self.switcher, form.url, form.anon_key, form.email, form.code
-            )
-            if result.signed_up:
-                print(f"Welcome to the pool: created your membership for {result.email}")
-            print(f"Logged in as {result.email} ({result.role})")
-            if result.guard_applied:
-                print(
-                    "Remote Control disabled in Claude Code's settings.json ("
-                    + ", ".join(result.guard_applied)
-                    + ") so sessions on borrowed logins never surface in a "
-                    "teammate's claude.ai"
-                )
-            print(f"Sync: {describe_report(result.report)}")
-            if result.suggest_strikes:
-                print(
-                    "Tip: cswap config set autoswitch.deadTokenStrikes 2 "
-                    "tolerates the pool's sync lag"
-                )
-
-        self._start_action("Pool login", do_login, show_output=True)
-
-    def action_pool_status(self) -> None:
-        def do_status() -> None:
-            from claude_swap.pool.cli import status_lines
-
-            for line in status_lines(self.switcher):
-                print(line)
-
-        self._start_action("Pool status", do_status, show_output=True)
-
-    def open_pool_share(self, number: str) -> None:
-        """Look up the slot's current pool row, then push the share modal.
-
-        The lookup (``get_account``) is a real network call with a 10s
-        timeout, so it runs on a worker thread — never on the UI loop — and
-        the modal is pushed only once the prefill is known.
-        """
-        snap = self.snapshot
-        acc = next(
-            (a for a in (snap.accounts if snap else ()) if a.number == number), None
-        )
-        label = (
-            (f"{acc.alias} ({acc.email})" if acc.alias else acc.email)
-            if acc is not None
-            else number
-        )
-        self.run_worker(
-            partial(self._pool_share_prefill_blocking, number, label),
-            thread=True,
-            group="pool-prefill",
-            exit_on_error=False,
-            name="pool share prefill",
-        )
-
-    def _pool_share_prefill_blocking(self, number: str, label: str) -> None:
-        """Worker body: the current pool row when this slot is already
-        published, or ``None`` (fresh publish defaults) otherwise or on
-        error; then hands off to the UI thread to push the modal."""
-        from claude_swap.pool.sync import build_sync
-
-        current: PoolShareForm | None = None
-        try:
-            sync = build_sync(self.switcher)
-            info = getattr(self.switcher, "slot_pool_info", None)
-            if sync is not None and info is not None:
-                account_id, _owned = info(number)
-                if account_id:
-                    row = sync.client.get_account(sync.session, account_id)
-                    if row is not None:
-                        current = PoolShareForm(
-                            shared=row.shared,
-                            swap_limit=row.share_swap_limit,
-                            hard_limit=row.share_hard_limit,
-                            hard_pace=row.share_hard_limit_pace,
-                            hard_taper=row.share_hard_limit_taper,
-                        )
-        except Exception:
-            current = None
-        self.call_from_thread(self._open_pool_share_modal, number, label, current)
-
-    def _open_pool_share_modal(
-        self, number: str, label: str, current: PoolShareForm | None
-    ) -> None:
-        self.push_screen(
-            PoolShareModal(number, label, current),
-            partial(self._on_pool_share_form, number),
-        )
-
-    def _on_pool_share_form(self, number: str, form: PoolShareForm | None) -> None:
-        if form is None:
-            return
-
-        def do_publish() -> None:
-            from claude_swap.exceptions import PoolError
-            from claude_swap.pool.cli import share_hard_label
-            from claude_swap.pool.sync import build_sync
-
-            sync = build_sync(self.switcher)
-            if sync is None:
-                raise PoolError("not logged in to a pool")
-            row = sync.publish_slot(
-                number,
-                shared=form.shared,
-                swap_limit=form.swap_limit,
-                hard_limit=form.hard_limit,
-                hard_pace=form.hard_pace,
-                hard_taper=form.hard_taper,
-            )
-            print(
-                f"{'Shared' if row.shared else 'Published (private)'} {row.email}"
-                + (f"  swap {row.share_swap_limit:g}" if row.share_swap_limit else "")
-                + share_hard_label(row)
-            )
-
-        self._start_action(f"Publish account {number}", do_publish, show_output=True)
-
-    def confirm_pool_withdraw(self, number: str, email: str) -> None:
-        self.push_screen(
-            ConfirmModal(
-                f"Withdraw {email} from the pool? "
-                "Borrowers lose it on their next sync.",
-                title="Withdraw account",
-                yes_label="Withdraw",
-            ),
-            partial(self._on_pool_withdraw_confirm, number),
-        )
-
-    def _on_pool_withdraw_confirm(self, number: str, confirmed: bool | None) -> None:
-        if not confirmed:
-            return
-
-        def do_withdraw() -> None:
-            from claude_swap.exceptions import PoolError
-            from claude_swap.pool.sync import build_sync
-
-            sync = build_sync(self.switcher)
-            if sync is None:
-                raise PoolError("not logged in to a pool")
-            sync.withdraw_slot(number)
-            print(f"Withdrawn account {number} from the pool")
-
-        self._start_action(f"Withdraw account {number}", do_withdraw)
-
-    def action_pool_sync_now(self) -> None:
-        def do_sync() -> None:
-            from claude_swap.pool.cli import describe_report, pool_logged_in
-            from claude_swap.pool.sync import run_pass_quietly
-
-            if not pool_logged_in(self.switcher):
-                print("skipped: not logged in")
-                return
-            report = run_pass_quietly(self.switcher, force=True)
-            if report is None:
-                print("skipped: pool disabled or the pass failed (see the log)")
-                return
-            print(describe_report(report))
-
-        self._start_action("Sync now", do_sync)
-
-    def action_pool_defaults(self) -> None:
-        def do_defaults() -> None:
-            from claude_swap.pool.cli import apply_pooled_defaults
-
-            if apply_pooled_defaults(self.switcher):
-                print("autoswitch.deadTokenStrikes set to 2")
-            else:
-                print("already at 2 or higher")
-
-        self._start_action("Pooled-machine defaults", do_defaults)
-
-    def action_pool_logout(self, keep: bool) -> None:
-        if keep:
-            self._do_pool_logout(keep=True)
-            return
-        count = self._borrowed_pool_account_count()
-        self.push_screen(
-            ConfirmModal(
-                f"Remove {count} borrowed account(s) from this machine and log out?",
-                title="Log out of the pool",
-                yes_label="Log out",
-            ),
-            self._on_pool_logout_confirm,
-        )
-
-    def _on_pool_logout_confirm(self, confirmed: bool | None) -> None:
-        if confirmed:
-            self._do_pool_logout(keep=False)
-
-    def _borrowed_pool_account_count(self) -> int:
-        """Slots on this machine linked to the pool but owned by someone
-        else — what a "remove borrowed accounts" logout would drop."""
-        snap = self.snapshot
-        info = getattr(self.switcher, "slot_pool_info", None)
-        if info is None or snap is None:
-            return 0
-        count = 0
-        for acc in snap.accounts:
-            account_id, owned = info(acc.number)
-            if account_id and not owned:
-                count += 1
-        return count
-
-    def _do_pool_logout(self, *, keep: bool) -> None:
-        def do_logout() -> None:
-            from claude_swap.pool.cli import logout_pool
-
-            result = logout_pool(self.switcher, keep=keep)
-            for num, email, reason in result.kept:
-                print(f"kept account {num} ({email}) locally: {reason}")
-            if keep:
-                suffix = "; borrowed accounts kept"
-            elif result.kept:
-                suffix = f"; {len(result.kept)} borrowed account(s) kept locally (see above)"
-            else:
-                suffix = "; borrowed accounts removed"
-            print(f"Logged out of the pool{suffix}")
-
-        self._start_action("Pool logout", do_logout, show_output=True)
 
     def action_add_current(self) -> None:
         self.push_screen(
