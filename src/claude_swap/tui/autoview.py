@@ -37,13 +37,13 @@ from claude_swap.autoswitch import (
 from claude_swap import recommend
 from claude_swap.exceptions import ConfigError
 from claude_swap.models import AccountsSnapshot
-from claude_swap.rules import resolve_rule
 from claude_swap.settings import (
     SETTING_SPECS,
+    counted_models,
     format_setting_value,
     load_settings,
     load_ui_settings,
-    parse_model_names,
+    model_choice,
     set_setting,
     unset_setting,
 )
@@ -222,12 +222,8 @@ class AutoScreen(Screen):
         if self._settings.threshold != self._configured_threshold:
             text.append(" (session)", style=palette.muted)
         text.append(f" · poll every {self._settings.interval_seconds:.0f}s")
-        models = parse_model_names(self._settings.model)
         text.append(" · model limit ")
-        text.append(
-            ", ".join(models) if models else "off",
-            style=palette.accent if models else "",
-        )
+        text.append(model_choice(self._settings.model), style=palette.accent)
         if self._adjusting:
             text.append("   ← → adjust · enter done", style=palette.muted)
         self.query_one("#auto-summary", Static).update(text)
@@ -261,42 +257,22 @@ class AutoScreen(Screen):
             Text(message, style=Palette.from_theme(self.app.current_theme).muted)
         )
 
-    def _scoped_names(self) -> list[str]:
-        """Per-model window names the accounts report (e.g. ``["Fable"]``),
-        first spelling wins, in snapshot order."""
-        snap = self.app.snapshot
-        seen: dict[str, str] = {}
-        for acc in (snap.accounts if snap else ()):
-            last_good = acc.usage.last_good
-            scoped = last_good.get("scoped") if isinstance(last_good, dict) else None
-            for window in scoped or []:
-                name = window.get("name") if isinstance(window, dict) else None
-                if isinstance(name, str) and name and name.lower() not in seen:
-                    seen[name.lower()] = name
-        return list(seen.values())
-
     def action_cycle_model(self) -> None:
-        """Cycle ``autoswitch.model``: off → each per-model window the
-        accounts report (e.g. Fable) → all → off. Saved to settings.json,
-        and the engine restarts on the new axes (fixed at construction)."""
-        options: list[str | None] = [None, *self._scoped_names(), "all"]
-        current = (self._settings.model or "").lower()
-        index = next(
-            (i for i, option in enumerate(options) if (option or "").lower() == current),
-            -1,  # a hand-edited list ("Fable,Opus"): the next step is "off"
-        )
-        chosen = options[(index + 1) % len(options)]
+        """Toggle ``autoswitch.model`` between all and fable. Saved to
+        settings.json, and the engine restarts on the new axes (fixed at
+        construction)."""
+        chosen = "fable" if model_choice(self._settings.model) == "all" else "all"
         self._settings = replace(self._settings, model=chosen)
         self._persist("autoswitch.model", chosen)
         # the ★ on every screen ranks on the same window set
-        self.app.routing_models = parse_model_names(chosen)
+        self.app.routing_models = counted_models(chosen)
         if self._engine is not None:
             self._restart_engine(dry_run=self._engine.dry_run)
         self._update_summary()
         snap = self.app.snapshot
         if snap is not None:
             self._on_snapshot(snap)  # re-rank candidates on the new axes
-        self._log_note(f"— model limit: {chosen or 'off'} —")
+        self._log_note(f"— model limit: {chosen} —")
 
     # -- engine -------------------------------------------------------------
 
@@ -396,13 +372,12 @@ class AutoScreen(Screen):
     ) -> Text:
         """Switch targets in the order the engine would take them, best first.
 
-        Same strategy and window set as the engine (recommend.py), so the ★
+        Same ranking and window set as the engine (recommend.py), so the ★
         is the account it would pick; each row says why: the room left and
         when that week resets, or when a blocked account is back.
         """
         palette = Palette.from_theme(self.app.current_theme)
-        models = parse_model_names(self._settings.model) if self._settings else ()
-        strategy = self._settings.strategy if self._settings else "best"
+        models = counted_models(self._settings.model if self._settings else None)
         now = time.time()
         # The engine's candidate set: in rotation, OAuth.
         rows = [
@@ -414,31 +389,21 @@ class AutoScreen(Screen):
         ]
         text = Text()
         text.append("Next best", style=palette.muted)
-        text.append(
-            "  " + {
-                "smart": "quota that expires first",
-                "consume-first": "soonest weekly reset",
-            }.get(strategy, "most room left"),
-            style=palette.track,
-        )
+        text.append("  quota that expires first", style=palette.track)
         if not rows:
             text.append("\n  no other switchable accounts", style=palette.muted)
             return text
         accounts = {
-            acc.number: (
-                None if acc.usage.sentinel else acc.usage.last_good,
-                resolve_rule(acc.rule, acc.usage.last_good, now),
-            )
+            acc.number: None if acc.usage.sentinel else acc.usage.last_good
             for acc in rows
         }
         threshold = self._settings.threshold if self._settings else None
-        ranked = recommend.rank(accounts, models, now, strategy=strategy, threshold=threshold)
+        ranked = recommend.rank(accounts, models, now, threshold=threshold)
         by_number = {acc.number: acc for acc in rows}
-        pick = recommend.best(accounts, models, now, strategy=strategy, threshold=threshold)
+        pick = recommend.best(accounts, models, now, threshold=threshold)
         top = pick[0] if pick else None
         for number, outlook in ranked:
             acc = by_number[number]
-            rule = accounts[number][1]
             entry = Text()
             if number == top:
                 entry.append("\n  ★ ", style=f"bold {palette.sev_ok}")
@@ -446,7 +411,7 @@ class AutoScreen(Screen):
                 entry.append("\n    ")
             entry.append(f"{acc.number:>2}  ", style=palette.foreground)
             entry.append(acc.email, style=palette.foreground)
-            pct = binding_pct(accounts[number][0], models)
+            pct = binding_pct(accounts[number], models)
             if acc.usage.sentinel is not None:
                 entry.append(
                     f"  {data.sentinel_label(acc.usage.sentinel)}", style=palette.muted
@@ -454,19 +419,10 @@ class AutoScreen(Screen):
             elif pct is None:
                 entry.append("  usage unknown", style=palette.muted)
             else:
-                if rule.hard_limit < 100.0 and pct >= rule.hard_limit:
-                    # Only the slot's OWN cap is called a hard limit.
-                    entry.append(
-                        f"  {pct:3.0f}% used · at hard limit {rule.hard_limit:.10g}%",
-                        style=palette.sev_crit,
-                    )
-                else:
-                    entry.append(f"  {pct:3.0f}% used", style=palette.severity(pct))
+                entry.append(f"  {pct:3.0f}% used", style=palette.severity(pct))
                 entry.append(
                     f"  {recommend.reason(outlook, now)}",
                     style=palette.sev_ok if number == top else palette.muted,
                 )
-            if rule.priority != 1:
-                entry.append(f"  p{rule.priority}", style=palette.muted)
             text.append(entry)
         return text

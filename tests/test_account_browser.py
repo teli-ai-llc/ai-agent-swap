@@ -165,6 +165,28 @@ def test_old_pool_keys_are_ignored_and_dropped_on_the_next_write(
     assert not any(key.startswith("pool") for key in record)
 
 
+def test_old_rule_keys_are_ignored_and_dropped_on_the_next_write(
+    temp_home, mock_claude_config, monkeypatch
+):
+    import json
+
+    from claude_swap.switcher import ClaudeAccountSwitcher
+    switcher = ClaudeAccountSwitcher()
+    monkeypatch.setattr(switcher, "_read_capture_credentials", lambda: '{"claudeAiOauth":{"accessToken":"test-token"}}')
+    switcher.add_account()
+    data = json.loads(switcher.sequence_file.read_text())
+    rule_keys = {"swapLimit", "hardLimit", "hardLimitPace", "hardLimitTaper", "priority"}
+    data["accounts"]["1"].update(
+        swapLimit=80.0, hardLimit=50.0, hardLimitPace=True, hardLimitTaper=True, priority=2
+    )
+    switcher.sequence_file.write_text(json.dumps(data))
+    assert not rule_keys & set(switcher._get_sequence_data()["accounts"]["1"])
+    switcher.set_alias("1", "work")
+    record = json.loads(switcher.sequence_file.read_text())["accounts"]["1"]
+    assert record["alias"] == "work"
+    assert not rule_keys & set(record)
+
+
 def _usage_entry(pct5, pct7, hours7, *, age=0.0):
     from datetime import datetime, timezone
 
@@ -214,14 +236,14 @@ def test_status_says_why_and_when_a_blocked_account_is_back():
 
     now = time.time()
     blocked = make_account(3, entry=_usage_entry(0, 95, 29.5))
-    outlook = recommend.outlook(blocked.usage.last_good, None, (), now)
+    outlook = recommend.outlook(blocked.usage.last_good, (), now)
     assert account_state(blocked, outlook, now) == "7d limit · back in 1d 5h"
     stale = make_account(4, entry=_usage_entry(0, 10, 100, age=900))
-    outlook = recommend.outlook(stale.usage.last_good, None, (), now)
+    outlook = recommend.outlook(stale.usage.last_good, (), now)
     assert account_state(stale, outlook, now) == "Ready *"
 
 
-def test_best_pick_marks_the_most_perishable_account_under_smart():
+def test_best_pick_marks_the_most_perishable_account():
     from claude_swap.tui.widgets import best_pick
 
     snap = AccountsSnapshot(
@@ -232,10 +254,8 @@ def test_best_pick_marks_the_most_perishable_account_under_smart():
         ),
         taken_at=time.time(),
     )
-    app = type("App", (), {"routing_strategy": "smart", "routing_models": ()})()
+    app = type("App", (), {"routing_models": ()})()
     assert best_pick(app, snap, time.time())[0] == "2"
-    app.routing_strategy = "best"
-    assert best_pick(app, snap, time.time())[0] == "1"
 
 
 def test_the_star_never_changes_a_cards_height():

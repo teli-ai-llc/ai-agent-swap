@@ -867,7 +867,6 @@ class TestDashboard:
                 "auto",
                 "add-menu",
                 "disable-menu",
-                "rules-menu",
                 "remove-menu",
                 "theme-menu",
                 "quit",
@@ -1351,7 +1350,7 @@ class TestAutoScreen:
             badge = app.screen.query_one("#mode-badge", Static)
             assert badge.render().plain.strip() == "LIVE"
 
-    async def test_model_limit_cycles_saves_and_restarts_engine(
+    async def test_model_limit_toggles_saves_and_restarts_engine(
         self, tmp_path, fake_engine
     ):
         fake = FakeSwitcher(
@@ -1371,29 +1370,28 @@ class TestAutoScreen:
             from textual.widgets import Static
 
             summary = screen.query_one("#auto-summary", Static)
-            assert "model limit off" in summary.render().plain
-            # off → Fable (the per-model window the accounts report)
+            assert "model limit all" in summary.render().plain
+            # all → fable
             await pilot.press("m")
             await settle(pilot)
-            assert screen._settings.model == "Fable"
-            assert "model limit Fable" in summary.render().plain
+            assert screen._settings.model == "fable"
+            assert "model limit fable" in summary.render().plain
+            assert app.routing_models == ("Fable",)
             raw = json.loads((tmp_path / "settings.json").read_text())
-            assert raw["autoswitch"]["model"] == "Fable"
+            assert raw["autoswitch"]["model"] == "fable"
             # the engine's model axes are fixed at construction: restarted,
             # same mode, on the new settings
             assert fake_engine.instances[0].stopped is True
-            assert fake_engine.instances[1].settings.model == "Fable"
+            assert fake_engine.instances[1].settings.model == "fable"
             assert fake_engine.instances[1].dry_run is True
-            # Fable → all → off (the key is removed again)
+            # fable → all
             await pilot.press("m")
             await settle(pilot)
             assert screen._settings.model == "all"
-            await pilot.press("m")
-            await settle(pilot)
-            assert screen._settings.model is None
+            assert app.routing_models == ("all",)
             raw = json.loads((tmp_path / "settings.json").read_text())
-            assert "model" not in raw.get("autoswitch", {})
-            assert "model limit off" in summary.render().plain
+            assert raw["autoswitch"]["model"] == "all"
+            assert "model limit all" in summary.render().plain
 
     async def test_back_stops_engine_and_restores_fetching(
         self, tmp_path, fake_engine
@@ -1733,16 +1731,11 @@ class TestThemeWiring:
 
 
 
-@pytest.mark.asyncio
-class TestAccountRulesUI:
-    """rules.py in the TUI: chips and ticks on the cards, the editor modal,
-    and the auto view's priority-aware candidate list."""
-
+class TestAccountCardHeader:
     def test_card_header_meta_moves_to_its_own_line_when_it_does_not_fit(self):
-        """Chips + over-limit marker + age are one group: on the header line
-        when the whole thing fits, else on the next line, right-aligned —
-        never wrapped mid-phrase by the terminal ("⛔ over" / "hard limit")."""
-        from claude_swap.rules import AccountRule
+        """The age note sits on the header line when the whole thing fits,
+        else on the next line, right-aligned — never wrapped mid-phrase by
+        the terminal."""
         from claude_swap.tui.widgets import account_card_text
 
         acc = dataclasses.replace(
@@ -1750,17 +1743,19 @@ class TestAccountRulesUI:
                 3, email="jawad.alsahlani@teli.ai",
                 entry=make_entry(60.0, 82.0, scoped=[("Fable", 99.0)], age_s=300),
             ),
-            rule=AccountRule(hard_limit=50.0, priority=3),
-            org_name="jawad.alsahlani@teli.ai's Organization",
+            org_name="jawad.alsahlani@teli.ai's Organization — Platform Engineering",
         )
-        meta = "p3 · hard 50%   ⛔ over hard limit   · 5m ago"
+        meta = "· 5m ago"
 
         wide = account_card_text(acc, 140, threshold=99.0, now=time.time()).plain.split("\n")
         assert wide[0].endswith(meta) and "Fable" in wide[1]
 
         lines = account_card_text(acc, 100, threshold=99.0, now=time.time()).plain.split("\n")
-        assert lines[0] == " 3  jawad.alsahlani@teli.ai  [jawad.alsahlani@teli.ai's Organization]"
-        assert lines[1].endswith(meta) and len(lines[1]) == 100 - 1  # right-aligned to the width
+        assert lines[0] == (
+            " 3  jawad.alsahlani@teli.ai"
+            "  [jawad.alsahlani@teli.ai's Organization — Platform Engineering]"
+        )
+        assert lines[1].endswith(meta) and len(lines[1]) == 100  # right-aligned to the width
         assert lines[1].startswith("    ") and lines[2].lstrip().startswith("Fable")
         assert all(len(line) <= 100 for line in lines)
 
@@ -1770,194 +1765,6 @@ class TestAccountRulesUI:
         acc = make_account(1, active=True, entry=make_entry(10.0, 20.0))
         lines = account_card_text(acc, 60, threshold=99.0, now=time.time()).plain.split("\n")
         assert lines[0].endswith("● active") and lines[1].lstrip().startswith("7d")
-
-    async def test_card_shows_rule_chips_hard_tick_and_over_limit_marker(self, tmp_path):
-        from claude_swap.rules import AccountRule
-
-        fake = FakeSwitcher(
-            [
-                make_account(1, active=True, entry=make_entry(47.0, 63.0)),
-                dataclasses.replace(
-                    make_account(2, entry=make_entry(30.0, 10.0)),
-                    rule=AccountRule(swap_limit=80.0, hard_limit=50.0, priority=2),
-                ),
-                dataclasses.replace(
-                    make_account(3, entry=make_entry(None, 55.0)),
-                    rule=AccountRule(hard_limit=50.0, priority=2),
-                ),
-            ],
-            tmp_path,
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await settle(pilot)
-            from claude_swap.tui.widgets import AccountsPanel, bar_cells
-            from claude_swap.tui.theme import Palette
-
-            panel = app.screen.query_one(AccountsPanel).render()
-            plain = panel.plain
-            card1 = plain.split("user2@example.com", 1)[0]
-            assert "p2" not in card1 and "hard" not in card1  # default rule: no chips
-            card2 = plain.split("user2@example.com", 1)[1].split("user3@example.com", 1)[0]
-            assert "p2 · swap 80% · hard 50%" in card2
-            # 7d 10% < 50%; the old reading's 5-hour 30% plays no part
-            assert "over hard limit" not in card2
-            card3 = plain.split("user3@example.com", 1)[1]
-            assert "p2 · hard 50%" in card3
-            assert "⛔ over hard limit" in card3  # 55% >= 50%
-            # the hard-limit tick is drawn in the critical color, the swap
-            # tick in the warning color, at their own positions
-            cells = bar_cells(10.0, 20, threshold=80.0, hard_limit=50.0, palette=Palette.DARK)
-            styles = {i: str(span.style) for span in cells.spans for i in range(span.start, span.end)}
-            assert styles[10] == Palette.DARK.sev_crit  # 50% of 20 cells
-            assert styles[16] == Palette.DARK.sev_warn  # 80% of 20 cells
-
-    def test_over_hard_limit_counts_fable_when_auto_switch_watches_it(self):
-        """The marker follows the windows the engine holds the limit against:
-        the 7-day one always, a model's only when auto-switch is set to
-        watch it — and never the removed 5-hour one."""
-        from claude_swap.rules import AccountRule
-        from claude_swap.tui.widgets import account_card_text, mini_account_text
-
-        now = time.time()
-        rule = AccountRule(hard_limit=50.0)
-        fable_over = dataclasses.replace(
-            make_account(2, entry=make_entry(None, 10.0, fable=55.0)), rule=rule
-        )
-        assert "over hard limit" not in account_card_text(fable_over, 120, now=now).plain
-        for models in (("Fable",), ("all",)):
-            card = account_card_text(fable_over, 120, now=now, models=models).plain
-            assert "⛔ over hard limit" in card
-            assert "⛔ hard limit" in mini_account_text(fable_over, now, models=models).plain
-        old_5h = dataclasses.replace(
-            make_account(3, entry=make_entry(55.0, 10.0, fable=10.0)), rule=rule
-        )
-        card = account_card_text(old_5h, 120, now=now, models=("all",)).plain
-        assert "over hard limit" not in card
-
-    async def test_rules_menu_opens_editor_and_saves(self, tmp_path):
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        saved: list[tuple] = []
-
-        def set_account_rule(number, **kwargs):
-            saved.append((number, kwargs))
-            print(f"Rule Account-{number}: ok")
-
-        fake.set_account_rule = set_account_rule
-        app = make_app(fake)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await settle(pilot)
-            await menu_select(pilot, "rules-menu")
-            from textual.widgets import ListView, Input
-
-            from claude_swap.tui.widgets import MenuItem
-
-            menu = app.screen.query_one("#menu", ListView)
-            ids = [item.action_id for item in menu.query(MenuItem)]
-            assert ids == ["rule:1", "rule:2", "back"]
-            labels = [
-                getattr(r := item.query_one("Static").render(), "plain", str(r))
-                for item in menu.query(MenuItem)
-            ]
-            assert "defaults" in labels[1]
-            await menu_select(pilot, "rule:2")
-            from claude_swap.tui.modals import RuleModal
-
-            assert isinstance(app.screen, RuleModal)
-            app.screen.query_one("#swap", Input).value = "95"
-            app.screen.query_one("#hard", Input).value = "50"
-            app.screen.query_one("#priority", Input).value = "2"
-            await pilot.press("enter")
-            await settle(pilot)
-            assert saved == [
-                ("2", {"swap_limit": 95.0, "hard_limit": 50.0, "hard_taper": False, "priority": 2})
-            ]
-
-    async def test_rule_editor_accepts_pace_as_the_hard_limit(self, tmp_path):
-        from claude_swap.rules import PACE
-
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        saved: list[tuple] = []
-        fake.set_account_rule = lambda number, **kw: saved.append((number, kw))
-        app = make_app(fake)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await settle(pilot)
-            app.open_rule_editor("2")
-            await pilot.pause()
-            from textual.widgets import Input
-
-            app.screen.query_one("#hard", Input).value = "pace"
-            await pilot.press("enter")
-            await settle(pilot)
-            assert saved == [
-                ("2", {"swap_limit": None, "hard_limit": PACE, "hard_taper": False, "priority": 1})
-            ]
-
-    async def test_rule_editor_rejects_bad_input_and_defaults_button_resets(self, tmp_path):
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        saved: list[tuple] = []
-        fake.set_account_rule = lambda number, **kw: saved.append((number, kw))
-        app = make_app(fake)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await settle(pilot)
-            app.open_rule_editor("2")
-            await pilot.pause()
-            from textual.widgets import Button, Input, Static
-
-            app.screen.query_one("#hard", Input).value = "150"
-            await pilot.press("enter")
-            await pilot.pause()
-            from claude_swap.tui.modals import RuleModal
-
-            assert isinstance(app.screen, RuleModal)  # still open
-            rendered = app.screen.query_one("#form-error", Static).render()
-            assert "hard limit must be between" in getattr(rendered, "plain", str(rendered))
-            assert saved == []
-            app.screen.query_one("#defaults", Button).press()
-            await settle(pilot)
-            assert saved == [("2", {"reset": True})]
-
-    async def test_auto_view_candidates_rank_by_priority_and_mark_hard_limit(
-        self, tmp_path, fake_engine
-    ):
-        from claude_swap.rules import AccountRule
-
-        fake = FakeSwitcher(
-            [
-                make_account(1, active=True, entry=make_entry(96.0, 20.0)),
-                dataclasses.replace(
-                    make_account(2, entry=make_entry(10.0, 5.0)),
-                    rule=AccountRule(hard_limit=50.0, priority=2),
-                ),
-                make_account(3, entry=make_entry(70.0, 5.0)),
-                dataclasses.replace(
-                    make_account(4, entry=make_entry(55.0, 5.0)),
-                    rule=AccountRule(hard_limit=50.0, priority=2),
-                ),
-            ],
-            tmp_path,
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await settle(pilot)
-            await pilot.press("g")
-            await pilot.pause()
-            await settle(pilot)
-            from textual.widgets import Static
-
-            plain = app.screen.query_one("#candidates", Static).render().plain
-            # priority 1 (70% used) ranks above the roomier priority-2 backup
-            assert plain.index("user3@example.com") < plain.index("user2@example.com")
-            # the capped backup is marked and sorts last
-            assert "at hard limit 50%" in plain
-            assert plain.index("user2@example.com") < plain.index("user4@example.com")
-            assert "p2" in plain
 
 
 @pytest.mark.asyncio

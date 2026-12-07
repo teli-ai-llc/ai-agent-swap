@@ -448,7 +448,7 @@ class TestBackoff:
         # BACKOFF_CAP_S is caught by two tests: this boundary check (which is
         # why it earns its keep — a direct failure here says exactly what
         # broke) and, independently,
-        # TestAdaptiveScheduler::test_consume_first_stale_target_holds_then_switches
+        # TestAdaptiveScheduler::test_smart_stale_target_holds_then_switches
         # — an unrelated scheduler test whose failure message says nothing
         # about backoff.
         cap = usage_store.BACKOFF_CAP_S

@@ -187,7 +187,7 @@ MenuItem Static.menu-item-muted { color: $secondary; }
 
 /* -- modals ----------------------------------------------------------------- */
 
-ConfirmModal, AddTokenModal, OutputModal, RuleModal, T3SyncModal {
+ConfirmModal, AddTokenModal, OutputModal, T3SyncModal {
     align: center middle;
     background: $background 60%;
 }

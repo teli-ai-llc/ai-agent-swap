@@ -18,6 +18,7 @@ from claude_swap.settings import (
     AutoSwitchSettings,
     T3Settings,
     UiSettings,
+    counted_models,
     effective_settings,
     load_settings,
     load_ui_settings,
@@ -35,7 +36,6 @@ def _args(**kwargs) -> argparse.Namespace:
         "interval": None,
         "cooldown": None,
         "include_api_key_accounts": None,
-        "strategy": None,
     }
     defaults.update(kwargs)
     return argparse.Namespace(**defaults)
@@ -66,7 +66,6 @@ class TestLoadSettings:
             "autoswitch": {
                 "threshold": 200,
                 "intervalSeconds": 1,
-                "hysteresisPct": -5,
                 "unhealthyTicks": 0,
                 "deadTokenStrikes": 99,
             }
@@ -74,7 +73,6 @@ class TestLoadSettings:
         loaded = load_settings(tmp_path)
         assert loaded.threshold == 99.9
         assert loaded.interval_seconds == 15.0  # usage-cache TTL floor
-        assert loaded.hysteresis_pct == 0.0
         assert loaded.unhealthy_ticks == 1
         assert loaded.dead_token_strikes == 10  # clamped to the [1, 10] range
 
@@ -86,17 +84,23 @@ class TestLoadSettings:
         assert loaded.threshold == AutoSwitchSettings().threshold
         assert loaded.include_api_key_accounts is True
 
-    def test_unsupported_strategy_falls_back_to_best(self, tmp_path: Path):
-        settings_path(tmp_path).write_text(
-            json.dumps({"autoswitch": {"strategy": "chaos"}})
-        )
-        assert load_settings(tmp_path).strategy == "best"
+    def test_old_strategy_and_hysteresis_keys_are_ignored(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(json.dumps({
+            "autoswitch": {"strategy": "consume-first", "hysteresisPct": 3}
+        }))
+        assert load_settings(tmp_path) == AutoSwitchSettings()
 
-    def test_consume_first_is_a_valid_strategy(self, tmp_path: Path):
-        settings_path(tmp_path).write_text(
-            json.dumps({"autoswitch": {"strategy": "consume-first"}})
-        )
-        assert load_settings(tmp_path).strategy == "consume-first"
+    def test_model_defaults_to_all(self, tmp_path: Path):
+        assert load_settings(tmp_path).model == "all"
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [("Fable", "fable"), (" FABLE ", "fable"), ("all", "all"),
+         ("Opus", "all"), ("Fable,Opus", "all"), (123, "all")],
+    )
+    def test_model_reads_fable_or_else_all(self, tmp_path: Path, raw, expected):
+        settings_path(tmp_path).write_text(json.dumps({"autoswitch": {"model": raw}}))
+        assert load_settings(tmp_path).model == expected
 
     def test_dead_token_strikes_default_is_one(self, tmp_path: Path):
         assert load_settings(tmp_path).dead_token_strikes == 1
@@ -111,9 +115,26 @@ class TestLoadSettings:
         )
         assert load_settings(tmp_path).dead_token_strikes == 1
 
-    def test_set_strategy_consume_first(self, tmp_path: Path):
-        set_setting(tmp_path, "autoswitch.strategy", "consume-first")
-        assert load_settings(tmp_path).strategy == "consume-first"
+    def test_set_model_is_case_insensitive(self, tmp_path: Path):
+        assert set_setting(tmp_path, "autoswitch.model", "Fable") == "fable"
+        raw = json.loads(settings_path(tmp_path).read_text())
+        assert raw["autoswitch"]["model"] == "fable"
+        assert load_settings(tmp_path).model == "fable"
+
+    def test_set_model_rejects_other_values(self, tmp_path: Path):
+        with pytest.raises(ConfigError, match="one of: all, fable"):
+            set_setting(tmp_path, "autoswitch.model", "Opus")
+        assert not settings_path(tmp_path).exists()
+
+
+class TestCountedModels:
+    def test_fable_counts_only_the_fable_window(self):
+        assert counted_models("fable") == ("Fable",)
+
+    def test_anything_else_counts_every_window(self):
+        assert counted_models("all") == ("all",)
+        assert counted_models(None) == ("all",)
+        assert counted_models("Opus") == ("all",)
 
 
 class TestSaveSettings:
@@ -243,23 +264,6 @@ class TestSetUnsetSetting:
         with pytest.raises(ConfigError, match="unknown setting"):
             set_setting(tmp_path, "autoswitch.bogus", "1")
 
-    def test_set_string_kind_round_trips(self, tmp_path: Path):
-        assert set_setting(tmp_path, "autoswitch.model", "Fable") == "Fable"
-        raw = json.loads(settings_path(tmp_path).read_text())
-        assert raw["autoswitch"]["model"] == "Fable"
-        assert load_settings(tmp_path).model == "Fable"
-
-    def test_set_string_kind_rejects_empty(self, tmp_path: Path):
-        with pytest.raises(ConfigError, match="unset"):
-            set_setting(tmp_path, "autoswitch.model", "   ")
-        assert not settings_path(tmp_path).exists()
-
-    def test_garbage_model_value_falls_back_to_none(self, tmp_path: Path):
-        settings_path(tmp_path).write_text(
-            json.dumps({"autoswitch": {"model": 123}})
-        )
-        assert load_settings(tmp_path).model is None
-
     def test_set_rejects_bool_words_strictly(self, tmp_path: Path):
         assert set_setting(tmp_path, "autoswitch.includeApiKeyAccounts", "FALSE") is False
         with pytest.raises(ConfigError, match="true or false"):
@@ -326,12 +330,8 @@ class TestMergedWithCli:
         assert merged.include_api_key_accounts is True
 
     def test_model_override(self):
-        merged = merged_with_cli(AutoSwitchSettings(), _args(model="Fable"))
-        assert merged.model == "Fable"
-
-    def test_strategy_override(self):
-        merged = merged_with_cli(AutoSwitchSettings(), _args(strategy="consume-first"))
-        assert merged.strategy == "consume-first"
+        merged = merged_with_cli(AutoSwitchSettings(), _args(model="fable"))
+        assert merged.model == "fable"
 
 
 class TestAtomicWriteThroughSymlink:

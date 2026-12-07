@@ -20,7 +20,7 @@ from claude_swap.printer import (
     muted,
     warning,
 )
-from claude_swap.settings import load_ui_settings
+from claude_swap.settings import MODEL_CHOICES, load_ui_settings
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 
@@ -499,207 +499,6 @@ Examples:
         sys.exit(130)
 
 
-def _rule_command(argv: list[str]) -> None:
-    """Handle `cswap rule [NUM|EMAIL] [--swap-limit] [--hard-limit] [--priority] [--reset]`.
-
-    Bare `cswap rule` lists every account's rule. Pre-dispatched before the
-    main parser like `alias` (a positional subcommand can't live in the main
-    parser's mutually-exclusive flag group).
-    """
-    from claude_swap.rules import (
-        KEEP,
-        parse_hard_limit,
-        parse_priority,
-        parse_swap_limit,
-        taper_limit,
-        week_progress,
-    )
-    from claude_swap.settings import load_settings
-
-    parser = argparse.ArgumentParser(
-        prog=f"{_prog_name()} rule",
-        description=(
-            "Per-account switching rules. swap limit: where auto-switch starts "
-            "looking for a better account while this one is active (default: "
-            "autoswitch.threshold). hard limit: never use the account past this "
-            "— not a switch target, and left at once when active (default 100). "
-            "'pace' (the bare --hard-limit) makes it the share of the account's "
-            "7-day window that has passed, so it is never used ahead of pace. "
-            "--taper shrinks the hard limit's reserve with the week: the cap is "
-            "100 - (100 - limit) x share of the week left, so a 50% limit is "
-            "80% with 40% of the week left and 100% at the reset. "
-            "priority: 1 is most preferred; lower numbers win, ties route by "
-            "usage, and the engine returns to a higher-priority account as soon "
-            "as it is healthy again (default 1)."
-        ),
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  cswap rule                                  # list every account's rule
-  cswap rule 3 --priority 2 --hard-limit      # a backup: only when others are out, never ahead of its week
-  cswap rule 3 --priority 2 --hard-limit 50   # ... or only to a fixed 50%
-  cswap rule 3 --hard-limit 50 --taper        # 50%, loosening to 100% as the week runs out
-  cswap rule 1 --swap-limit 95
-  cswap rule 3 --hard-limit off               # clear one field
-  cswap rule 3 --reset                        # clear all three
-        """,
-    )
-    parser.add_argument(
-        "account",
-        nargs="?",
-        metavar="NUM|EMAIL",
-        help="Account to edit (number, email, or alias). Omit to list rules.",
-    )
-    parser.add_argument(
-        "--swap-limit", metavar="PCT",
-        help="1-100, or 'off' for the global threshold",
-    )
-    parser.add_argument(
-        "--hard-limit", metavar="PCT|pace", nargs="?", const="pace",
-        help="'pace' (the bare flag): the share of the week that has passed; or 1-100, or 'off' (= 100)",
-    )
-    parser.add_argument(
-        "--taper", action=argparse.BooleanOptionalAction, default=None,
-        help="The hard limit's reserve shrinks with the week left (--no-taper: a fixed limit)",
-    )
-    parser.add_argument(
-        "--priority", metavar="N", help="1-99 (1 = most preferred), or 'off' (= 1)",
-    )
-    parser.add_argument(
-        "--reset", action="store_true", help="Clear all three (defaults)",
-    )
-    parser.add_argument("--json", action="store_true", help="Machine-readable output")
-    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
-    args = parser.parse_args(argv)
-
-    editing = args.reset or any(
-        v is not None for v in (args.swap_limit, args.hard_limit, args.priority, args.taper)
-    )
-    if args.account is None and editing:
-        parser.error("NUM|EMAIL is required when setting a rule")
-    if args.account is not None and not editing:
-        parser.error(
-            "nothing to set: pass --swap-limit / --hard-limit / --priority "
-            "(or --reset)"
-        )
-
-    try:
-        switcher = ClaudeAccountSwitcher(debug=args.debug)
-        _guard_root(switcher)
-        threshold = load_settings(switcher.backup_dir).threshold
-
-        if args.account is None:
-            data = switcher._get_sequence_data() or {}
-            rules = switcher.account_rules()
-            rows = [
-                (
-                    str(num),
-                    (data.get("accounts", {}).get(str(num)) or {}).get("email", ""),
-                    rules.get(str(num)),
-                )
-                for num in data.get("sequence", [])
-            ]
-            if args.json:
-                print(json.dumps({
-                    "schemaVersion": 1,
-                    "threshold": threshold,
-                    "rules": [
-                        {
-                            "number": int(num),
-                            "email": email,
-                            "swapLimit": rule.swap_limit,
-                            "hardLimit": rule.hard_limit,
-                            "hardLimitPace": rule.hard_pace,
-                            "hardLimitTaper": rule.hard_taper,
-                            "priority": rule.priority,
-                        }
-                        for num, email, rule in rows
-                        if rule is not None
-                    ],
-                }, indent=2))
-                return
-            if not rows:
-                print(dimmed("No accounts are managed yet."))
-                return
-            # A pace-bound limit is shown with the number it means right now,
-            # from the usage already on disk (never a fetch).
-            entries: dict = {}
-            if any(
-                rule is not None and (rule.hard_pace or rule.hard_taper)
-                for _, _, rule in rows
-            ):
-                try:
-                    entries = switcher.usage_entries_by_account(fetch=set())
-                except Exception:
-                    entries = {}
-            now = time.time()
-            print(bolded("Account rules:"))
-            for num, email, rule in rows:
-                if rule is None:
-                    continue
-                swap = (
-                    f"{rule.swap_limit:.10g}%"
-                    if rule.swap_limit is not None
-                    else f"{threshold:.10g}% (threshold)"
-                )
-                if rule.hard_pace:
-                    entry = entries.get(num)
-                    progress = week_progress(entry.last_good if entry else None, now)
-                    hard = "pace" + (f" ({progress:.0f}%)" if progress is not None else "")
-                    if rule.hard_limit < 100.0:
-                        hard += f" ≤{rule.hard_limit:.10g}%"
-                elif rule.hard_taper and rule.hard_limit < 100.0:
-                    entry = entries.get(num)
-                    progress = week_progress(entry.last_good if entry else None, now)
-                    hard = f"{rule.hard_limit:.10g}% taper"
-                    if progress is not None:
-                        hard += f" (now {taper_limit(rule.hard_limit, progress):.0f}%)"
-                else:
-                    hard = f"{rule.hard_limit:.10g}%"
-                print(
-                    f"  {num}: {email}  "
-                    f"{muted(f'priority {rule.priority} · swap {swap} · hard {hard}')}"
-                    + ("" if not rule.is_default else f"  {dimmed('(defaults)')}")
-                )
-            return
-
-        try:
-            swap = KEEP if args.swap_limit is None else parse_swap_limit(args.swap_limit)
-            hard = KEEP if args.hard_limit is None else parse_hard_limit(args.hard_limit)
-            prio = KEEP if args.priority is None else parse_priority(args.priority)
-        except ValueError as exc:
-            parser.error(str(exc))
-        try:
-            num, email, rule = switcher.set_account_rule(
-                args.account,
-                swap_limit=swap,
-                hard_limit=hard,
-                hard_taper=KEEP if args.taper is None else args.taper,
-                priority=prio,
-                reset=args.reset,
-                quiet=args.json,
-            )
-        except ValueError as exc:
-            parser.error(str(exc))
-        if args.json:
-            print(json.dumps({
-                "schemaVersion": 1,
-                "number": int(num),
-                "email": email,
-                "swapLimit": rule.swap_limit,
-                "hardLimit": rule.hard_limit,
-                "hardLimitPace": rule.hard_pace,
-                "hardLimitTaper": rule.hard_taper,
-                "priority": rule.priority,
-            }, indent=2))
-    except ClaudeSwitchError as e:
-        error(f"Error: {e}")
-        sys.exit(1)
-    except KeyboardInterrupt:
-        print(f"\n{dimmed('Operation cancelled')}")
-        sys.exit(130)
-
-
 def _alias_command(argv: list[str]) -> None:
     """Handle `cswap alias [NUM|EMAIL] [NAME] [--unset]`.
 
@@ -806,7 +605,7 @@ Exit codes with --once:
 Examples:
   cswap auto                       # foreground loop, switch at 90%% used
   cswap auto --threshold 80        # switch earlier
-  cswap auto --model Fable         # also switch when the Fable weekly limit is hit
+  cswap auto --model fable         # count only the Fable weekly limit besides 7d
   cswap auto --json                # one JSON event per line (for scripts)
   cswap auto --once; echo $?       # single tick, outcome in exit code
   cswap auto --dry-run             # log decisions, never actually switch
@@ -847,12 +646,12 @@ Defaults live in settings.json in the backup root; flags override them.
     )
     parser.add_argument(
         "--model",
-        metavar="NAMES",
+        type=str.lower,
+        choices=MODEL_CHOICES,
         help=(
-            "Also switch when a per-model weekly limit is hit, not just the "
-            "account-wide 7-day window. One name or a comma-separated list "
-            "(e.g. Fable, Opus, Sonnet, Haiku, or 'Fable,Opus'), or 'all' "
-            "for every per-model window an account reports"
+            "Weekly limits that count besides the account-wide 7-day window: "
+            "'fable' (the Fable one) or 'all' (every per-model one an account "
+            "reports; default)"
         ),
     )
     parser.add_argument(
@@ -862,17 +661,6 @@ Defaults live in settings.json in the backup root; flags override them.
         help=(
             "Allow switching onto managed API-key accounts as a last resort "
             "(they bill per token; default: excluded)"
-        ),
-    )
-    parser.add_argument(
-        "--strategy",
-        choices=("best", "consume-first", "smart"),
-        default=None,
-        help=(
-            "Target selection: 'best' (most quota left; default), "
-            "'consume-first' (proactively use the account whose weekly window "
-            "resets soonest) or 'smart' (proactively use the account whose "
-            "remaining weekly quota would otherwise expire first)"
         ),
     )
     parser.add_argument(
@@ -1280,9 +1068,6 @@ def main() -> None:
     if argv and argv[0] == "alias":
         _alias_command(argv[1:])
         return
-    if argv and argv[0] in ("rule", "rules"):
-        _rule_command(argv[1:])
-        return
     if argv and argv[0] == "swap":
         _swap_command(argv[1:])
         return
@@ -1325,8 +1110,6 @@ Commands:
   %(prog)s alias <num|email> <name>   set a short alias for an account
   %(prog)s alias <num|email> --unset  remove an account's alias
   %(prog)s alias                      list all aliases
-  %(prog)s rule <num|email> [...]     set an account's swap/hard limit and priority
-  %(prog)s rule                       list every account's rule
   %(prog)s swap <a> <b>               exchange two accounts' slot numbers
   %(prog)s move <a> <slot>            assign an account to a slot (swaps if taken)
   %(prog)s auto                       auto-switch when nearing rate limits
@@ -1348,7 +1131,7 @@ Commands:
 Aliases: ls=list  rm=remove  update=upgrade""",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Flags combine with subcommands:
-  %(prog)s switch --strategy best           # pick the account with most quota left
+  %(prog)s switch --strategy best           # switch to the ★ best pick
   %(prog)s switch --strategy next-available # rotate, skipping rate-limited accounts
   %(prog)s switch user@example.com
   %(prog)s list --token-status
@@ -1395,17 +1178,18 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         metavar="{best,next-available}",
         help=(
             "With bare 'switch': pick the target by remaining quota. "
-            "'best' jumps to the account with the most headroom; "
+            "'best' jumps to the account auto-switch would pick (the ★ best pick); "
             "'next-available' rotates to the next account, skipping any at their limit"
         ),
     )
     parser.add_argument(
         "--model",
-        metavar="NAMES",
+        type=str.lower,
+        choices=MODEL_CHOICES,
         help=(
-            "With 'switch --strategy': also count these models' per-model "
-            "weekly limits when comparing accounts (comma-separated display "
-            "names, or 'all'). Defaults to the autoswitch.model setting"
+            "With 'switch --strategy': the weekly limits that count besides "
+            "7d when comparing accounts, 'fable' or 'all'. Defaults to the "
+            "autoswitch.model setting"
         ),
     )
     parser.add_argument(
@@ -1705,7 +1489,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                     print_catalog(payload)
                     payload = None
         elif args.switch:
-            from claude_swap.settings import load_settings, parse_model_names
+            from claude_swap.settings import counted_models, load_settings
 
             # Only the usage-aware strategies read model limits: --model wins;
             # otherwise the persistent autoswitch.model setting applies
@@ -1713,10 +1497,10 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             if args.strategy is None:
                 models, model_source = (), None
             elif args.model is not None:
-                models, model_source = parse_model_names(args.model), "cli"
+                models, model_source = counted_models(args.model), "cli"
             else:
-                models = parse_model_names(load_settings(switcher.backup_dir).model)
-                model_source = "autoswitch.model" if models else None
+                models = counted_models(load_settings(switcher.backup_dir).model)
+                model_source = "autoswitch.model"
             payload = switcher.switch(
                 strategy=args.strategy,
                 json_output=args.json,

@@ -199,7 +199,8 @@ class TestCLI:
             cli.main()
 
         switcher_cls.return_value.switch.assert_called_once_with(
-            strategy="best", json_output=False, models=(), model_source=None
+            strategy="best", json_output=False,
+            models=("all",), model_source="autoswitch.model",
         )
 
     def test_switch_strategy_falls_back_to_configured_model(self):
@@ -211,7 +212,7 @@ class TestCLI:
              patch.object(sys, "argv", ["claude-swap", "--switch", "--strategy", "best"]), \
              patch("os.geteuid", return_value=1000, create=True), \
              patch("claude_swap.settings.load_settings",
-                   return_value=AutoSwitchSettings(model="Fable")), \
+                   return_value=AutoSwitchSettings(model="fable")), \
              patch("claude_swap.update_check.check_for_update", return_value=None):
             cli.main()
 
@@ -221,24 +222,33 @@ class TestCLI:
         )
 
     def test_switch_model_flag_overrides_setting(self):
-        """--model beats autoswitch.model, is deduped, and reports 'cli'."""
+        """--model beats autoswitch.model, ignores case, and reports 'cli'."""
         from claude_swap.settings import AutoSwitchSettings
 
         with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
              patch.object(sys, "argv", [
                  "claude-swap", "--switch", "--strategy", "next-available",
-                 "--model", "Opus, opus,Fable",
+                 "--model", "FABLE",
              ]), \
              patch("os.geteuid", return_value=1000, create=True), \
              patch("claude_swap.settings.load_settings",
-                   return_value=AutoSwitchSettings(model="Sonnet")), \
+                   return_value=AutoSwitchSettings(model="all")), \
              patch("claude_swap.update_check.check_for_update", return_value=None):
             cli.main()
 
         switcher_cls.return_value.switch.assert_called_once_with(
             strategy="next-available", json_output=False,
-            models=("Opus", "Fable"), model_source="cli",
+            models=("Fable",), model_source="cli",
         )
+
+    def test_switch_model_accepts_only_fable_or_all(self, capsys):
+        with patch.object(sys, "argv", [
+            "claude-swap", "--switch", "--strategy", "best", "--model", "Opus",
+        ]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert "invalid choice" in capsys.readouterr().err
 
     def test_switch_model_without_strategy_is_rejected(self, capsys):
         """--model is meaningless without a usage-aware strategy."""
@@ -821,7 +831,6 @@ class TestRunCommand:
             env=_subprocess_env(),
         )
         assert "alias <num|email>" in result.stdout
-        assert "rule <num|email>" in result.stdout
 
     def test_session_error_exits_cleanly(self, capsys):
         class FailingSessionManager:
@@ -1442,84 +1451,6 @@ class TestAliasCommand:
 
         data = ClaudeAccountSwitcher()._get_sequence_data()
         assert "alias" not in data["accounts"]["2"]
-
-    def test_rule_sets_lists_and_reports_json(self, temp_home, capsys):
-        import json as _json
-
-        self._seeded_switcher_env(temp_home)
-        with patch("os.geteuid", return_value=1000, create=True):
-            cli._rule_command(
-                ["2", "--priority", "2", "--hard-limit", "50", "--swap-limit", "95%"]
-            )
-        record = ClaudeAccountSwitcher()._get_sequence_data()["accounts"]["2"]
-        assert (record["priority"], record["hardLimit"], record["swapLimit"]) == (2, 50.0, 95.0)
-        assert "p2 · swap 95% · hard 50%" in capsys.readouterr().out
-
-        with patch("os.geteuid", return_value=1000, create=True):
-            cli._rule_command([])
-        assert "priority 2 · swap 95% · hard 50%" in capsys.readouterr().out
-
-        with patch("os.geteuid", return_value=1000, create=True):
-            cli._rule_command(["--json"])
-        payload = _json.loads(capsys.readouterr().out)
-        assert payload["rules"] == [{
-            "number": 2, "email": "work@co.com",
-            "swapLimit": 95.0, "hardLimit": 50.0, "hardLimitPace": False,
-            "hardLimitTaper": False, "priority": 2,
-        }]
-
-    def test_rule_bare_hard_limit_flag_means_pace(self, temp_home, capsys):
-        import json as _json
-
-        self._seeded_switcher_env(temp_home)
-        with patch("os.geteuid", return_value=1000, create=True):
-            cli._rule_command(["2", "--priority", "2", "--hard-limit"])
-        record = ClaudeAccountSwitcher()._get_sequence_data()["accounts"]["2"]
-        assert record["hardLimitPace"] is True and "hardLimit" not in record
-        assert "p2 · hard pace" in capsys.readouterr().out
-
-        with patch("os.geteuid", return_value=1000, create=True):
-            cli._rule_command([])
-        out = capsys.readouterr().out
-        assert "priority 2 · swap" in out and "· hard pace" in out  # no usage yet: no (NN%)
-
-        with patch("os.geteuid", return_value=1000, create=True):
-            cli._rule_command(["--json"])
-        payload = _json.loads(capsys.readouterr().out)
-        assert payload["rules"][0]["hardLimit"] == 100.0
-        assert payload["rules"][0]["hardLimitPace"] is True
-
-        with patch("os.geteuid", return_value=1000, create=True):
-            cli._rule_command(["2", "--hard-limit", "50", "--json"])
-        assert _json.loads(capsys.readouterr().out)["hardLimitPace"] is False
-        record = ClaudeAccountSwitcher()._get_sequence_data()["accounts"]["2"]
-        assert "hardLimitPace" not in record and record["hardLimit"] == 50.0
-
-    def test_rule_off_clears_one_field_and_reset_clears_all(self, temp_home, capsys):
-        self._seeded_switcher_env(temp_home)
-        with patch("os.geteuid", return_value=1000, create=True):
-            cli._rule_command(["work@co.com", "--priority", "3", "--hard-limit", "40"])
-            cli._rule_command(["2", "--hard-limit", "off"])
-        record = ClaudeAccountSwitcher()._get_sequence_data()["accounts"]["2"]
-        assert "hardLimit" not in record and record["priority"] == 3
-        with patch("os.geteuid", return_value=1000, create=True):
-            cli._rule_command(["2", "--reset"])
-        record = ClaudeAccountSwitcher()._get_sequence_data()["accounts"]["2"]
-        assert not any(k in record for k in ("swapLimit", "hardLimit", "priority"))
-        assert "defaults" in capsys.readouterr().out
-
-    def test_rule_rejects_bad_values_and_empty_edits(self, temp_home, capsys):
-        self._seeded_switcher_env(temp_home)
-        with patch("os.geteuid", return_value=1000, create=True):
-            with pytest.raises(SystemExit):
-                cli._rule_command(["2", "--priority", "0"])
-            assert "between 1 and 99" in capsys.readouterr().err
-            with pytest.raises(SystemExit):
-                cli._rule_command(["2"])  # nothing to set
-            with pytest.raises(SystemExit):
-                cli._rule_command(["--reset"])  # no account
-        record = ClaudeAccountSwitcher()._get_sequence_data()["accounts"]["2"]
-        assert "priority" not in record
 
     def test_list_aliases(self, temp_home, capsys):
         switcher = self._seeded_switcher_env(temp_home)

@@ -210,7 +210,6 @@ class BrowserDashboardScreen(DashboardScreen):
             acc, max(30, self.size.width - 8), threshold=self.app.threshold_pct,
             palette=palette, now=now,
             pick=pick_reason(picked, outlooks, now) if acc.number == picked else None,
-            models=getattr(self.app, "routing_models", ()),
         )
         if acc.number == picked:
             text.append(f"\n    ★ {pick_reason(picked, outlooks, now)}", style=palette.sev_ok)
@@ -219,9 +218,7 @@ class BrowserDashboardScreen(DashboardScreen):
         text.append("│", style=f"bold {palette.foreground}")
         text.append(" time gone in the window (fill past it = ahead of pace)   ", style=palette.muted)
         text.append("┃", style=palette.sev_warn)
-        text.append(" switch point   ", style=palette.muted)
-        text.append("┃", style=palette.sev_crit)
-        text.append(" hard limit", style=palette.muted)
+        text.append(" switch point", style=palette.muted)
         detail.update(text)
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
@@ -246,7 +243,6 @@ class BrowserDashboardScreen(DashboardScreen):
             entries.extend([
                 ("Switch to selected account", f"select:{acc.number}"),
                 ("Include in / exclude from auto-switch", f"disable:{acc.number}"),
-                ("Edit switching rules", f"rule:{acc.number}"),
             ])
             if acc.kind != "api_key":
                 entries.append(("Set up this account in T3…", f"t3:{acc.number}"))

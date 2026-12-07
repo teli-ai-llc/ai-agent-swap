@@ -90,36 +90,33 @@ Not sure which one? `cswap list` is the dashboard — every account's Fable and 
 cswap list
 ```
 
-Or let claude-swap auto-pick by remaining quota — `cswap switch --strategy best` (most quota left) or `--strategy next-available` (skip rate-limited accounts).
+Or let claude-swap auto-pick by remaining quota — `cswap switch --strategy best` (the account auto-switch would pick) or `--strategy next-available` (skip rate-limited accounts).
 
 **Note:** You usually don't need to restart — on Linux/Windows the new account is picked up automatically, and on macOS after the Keychain cache expires. To apply it instantly, restart Claude Code or reopen the VS Code extension tab. See [Tips](#tips) for the per-platform details.
 
 ### Automatic switching
 
-Let claude-swap watch your usage and switch for you. When the active account's 7-day window — or, with `--model`, a model's weekly limit such as Fable — reaches the threshold (default 90%), it switches to the account with the most quota left — before you hit the limit, and safe to run while Claude Code is working:
+Let claude-swap watch your usage and switch for you. When the active account's 7-day window — or a model's weekly limit such as Fable — reaches the threshold (default 90%), it switches to another account with room — before you hit the limit, and safe to run while Claude Code is working. Below the threshold it also moves to quota that would otherwise expire unused:
 
 ```bash
 cswap auto                     # foreground loop, polls every 60s
 cswap auto --threshold 80      # switch earlier
-cswap auto --model Fable       # also switch when the Fable weekly limit is hit
+cswap auto --model fable       # count only the Fable weekly limit besides 7d
 cswap auto --once              # single check-and-switch, for cron/scripts
 cswap auto --dry-run           # log what it would do, never switch
-cswap auto --strategy consume-first   # burn the soonest-resetting account first
-cswap auto --strategy smart           # burn the quota that would otherwise go to waste first
 ```
 
 <details>
 <summary>How it behaves & advanced usage</summary>
 
 - Runs safely alongside Claude Code: switches take the same credential locks Claude Code uses, so a swap never collides with a token refresh.
-- A cooldown (default 5 min) and a hysteresis margin stop it flip-flopping near the threshold: a proactive switch only lands on an account that's below the threshold *and* better than the current one by the margin — a candidate that clears the margin is always taken, but two accounts hovering at the line never ping-pong. When every account is exhausted it keeps checking on a bounded slow cadence, waking sooner for an imminent reset.
-- **Strategies** (`--strategy`, or `cswap config set autoswitch.strategy`): `best` (default) stays put until the active account nears its limit, then moves to the account with the most quota left. `consume-first` proactively keeps you on the account whose **weekly window resets soonest** — use-it-or-lose-it — switching to a sooner-resetting account (with room to spare) even below the threshold, so perishable weekly quota isn't wasted. `smart` weighs **how much** is left as well as **when** it resets: it ranks accounts by the weekly room left divided by the hours until that week resets (the burn rate you'd need to use it all). 40% left that expires in 8 hours beats 45% left for 6 days, and a fresh week is saved for later. It never lands on an account with under 10% left on its tightest window (so not one about to hit a limit), counts a shared account only up to its owner's hard limit, and below the threshold moves only when the target is clearly more perishable (1.5x the active account's rate, and at least 0.25 %/h more), behind the usual cooldown and no-return guard. `cswap switch --strategy best` and every "best pick" in the UI follow the configured strategy.
+- A cooldown (default 5 min) and a no-return guard stop it flip-flopping near the threshold: a proactive switch only lands on an account that's below the threshold, and it does not hop straight back to the account it just left. When every account is exhausted it keeps checking on a bounded slow cadence, waking sooner for an imminent reset.
+- **How it picks** — one strategy, which weighs **how much** is left as well as **when** it resets: it ranks accounts by the weekly room left divided by the hours until that week resets (the burn rate you'd need to use it all). 40% left that expires in 8 hours beats 45% left for 6 days, and a fresh week is saved for later. It never lands on an account with under 10% left on its tightest window (so not one about to hit a limit), and below the threshold moves only when the target is clearly more perishable (1.5x the active account's rate, and at least 0.25 %/h more), behind the usual cooldown and no-return guard. `cswap switch --strategy best` and every "best pick" in the UI use the same ranking.
 - Usage polling is adaptive — a couple of accounts per check, busy alternates watched more closely, and exhausted ones checked about every ten minutes (or slower after 429s) — so API traffic stays flat no matter how many accounts you manage.
 - It fails safe: if a usage check errors it keeps trusting the last-known numbers while retries back off, and an expired token on an idle machine makes it hold rather than fail over (Claude Code refreshes the token on your next message).
 - An account whose refresh token has died is quarantined and reported until you either log in with it and re-run `cswap add --slot N`, or replace its stored credentials from a known-good export — a plain `cswap import backup.cswap` replaces dead-token slots on its own (`--force` is still required to replace other existing accounts; note a stale export can carry an already-superseded token). API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
 - To hold an account out of rotation yourself — a work account you don't want touched, one you're resting — run `cswap disable <num|email>`; `cswap enable <num|email>` puts it back. Disabled accounts are skipped by auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies, but stay fully managed and remain a valid explicit `cswap switch <num|email>` target. They show a `(disabled)` marker in `cswap list`, in the [TUI](#interactive-dashboard-tui), and in the [menu bar](#menu-bar-macos) — both of which also let you toggle the state in place (TUI: menu → *Disable / enable account…*; menu bar: *Disable / enable account*).
-- By default only the account-wide 7-day window drives switching. The **weekly per-model limit** (e.g. Fable) is usually the one you hit first: add `--model Fable` (or `cswap config set autoswitch.model Fable`) to fold that model's window into the decision, so it switches off an account whose model quota is spent even while its 7-day window still has room.
-  - **Model names** are Anthropic's own per-model `display_name`s, matched case-insensitively. The exact strings for your accounts are the per-model rows in `cswap list` (e.g. a line reading `Fable: 100%`).
+- **Which limits count** (`--model`, or `cswap config set autoswitch.model`): besides the account-wide 7-day window, `all` (the default) counts every per-model weekly limit an account reports, and `fable` counts only the Fable one. The weekly per-model limit is usually the one you hit first, so auto-switch leaves an account whose model quota is spent even while its 7-day window still has room. `cswap switch --strategy best|next-available` takes the same `--model fable|all`.
 
 For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked — no viable target), and `--json` emits one JSON event per line:
 
@@ -130,24 +127,6 @@ For cron/systemd timers, `--once` reports the outcome in its exit code (`0` swit
 Defaults like the threshold and cooldown are configurable with `cswap config set autoswitch.threshold 80` — flags override them (see [Configuration](#configuration)).
 
 </details>
-
-### Account rules — limits and priorities
-
-Give each account its own limits and a priority; the auto-switcher and the `best` / `next-available` strategies honour them:
-
-- **swap limit** — where auto-switch starts looking for a better account while this one is active (default: the global `autoswitch.threshold`).
-- **hard limit** — never use the account past this. It is not a switch target once there, and if it is the active account the engine leaves it at once, even far below its swap limit. The bare `--hard-limit` (or `--hard-limit pace`) is the **pace** limit: the share of the account's 7-day window that has already passed — 60% through the week, 60% — recomputed on every tick, so the account is never used ahead of pace and the cap needs no adjusting. A number (`--hard-limit 50`) is the fixed alternative, and `--hard-limit 50 --taper` loosens that number as the week runs out (`100 - (100 - 50) × share of the week left`: 80% with 40% left). Like a fixed limit, pace applies to whichever window is highest (7-day, or a per-model weekly one such as Fable); right after a weekly reset it is 0 until the clock has moved, and while the 7-day window's reset time is not known yet nothing but the number binds.
-- **priority** — 1 is most preferred. Candidates are ranked by priority first, then by usage; while a lower-priority account is active, the engine returns to a higher-priority one as soon as it is healthy again.
-
-```bash
-cswap rule                                   # every account's rule (a pace limit shows its current number)
-cswap rule 3 --priority 2 --hard-limit       # a borrowed backup: only when mine are out, never ahead of its week
-cswap rule 3 --priority 2 --hard-limit 50    # ... or only to a fixed 50%
-cswap rule 1 --swap-limit 95                 # leave this account a little later than the global threshold
-cswap rule 3 --reset                         # back to the defaults
-```
-
-Example: two accounts of your own (priority 1) and a friend's backup (priority 2, hard limit pace). Auto-switch routes between your own two by usage; when both are spent it moves to the backup; the moment the backup reaches where its owner's week stands — say 40%, three days in — it returns to whichever of yours has room, even though both are past their swap limits, and it does not land on the backup again until the week has moved on. The TUI shows each rule on the account card (a red tick on the bars marks the hard limit, moving along with the week for a pace one) and edits it under *Account rules…*, where `pace` is accepted in the hard-limit field.
 
 ### Run multiple accounts at the same time (session mode)
 
@@ -203,9 +182,9 @@ The terminal dashboard uses a searchable table, with one row per account and ful
 
 Use the arrow keys to select an account, **Enter** or **s** to switch, **/** to search, and **m** for actions on the selected account. Each usage cell shows how much is used and how long until that window resets (`47% · 2h 13m`); full reset times and per-model quotas live in the selected account's detail area. An asterisk beside a percentage marks a reading older than five minutes (inactive accounts are polled every 5–10 minutes) — still the best number known, shown for reference. A window whose reset time has passed reads `0% · just reset` until the next check confirms it.
 
-**★ Best pick.** The account auto-switch would choose right now, under your configured strategy, is starred in the table, the cards, `cswap list`, `cswap list --compact`, the auto-switch view's *Next best* list and the menu bar, with the reason (`62% left this week · resets in 1d 4h`). Accounts that cannot be picked say why and when they're back (`Fable limit · back in 22h`, `owner cap · back in 1d 9h`). The menu bar's *Switch to best* names its target before you click it.
+**★ Best pick.** The account auto-switch would choose right now is starred in the table, the cards, `cswap list`, `cswap list --compact`, the auto-switch view's *Next best* list and the menu bar, with the reason (`62% left this week · resets in 1d 4h`). Accounts that cannot be picked say why and when they're back (`Fable limit · back in 22h`). The menu bar's *Switch to best* names its target before you click it.
 
-**Reading the bars.** Every bar carries a white `│` at the share of its window that has already gone by: fill past that mark means the account is being used faster than an even pace. The yellow `┃` is the auto-switch point and the red `┃` an owner's hard limit.
+**Reading the bars.** Every bar carries a white `│` at the share of its window that has already gone by: fill past that mark means the account is being used faster than an even pace. The yellow `┃` is the auto-switch point.
 
 To remove a local account, select it and press **Delete**, or choose **Remove selected account locally** under **m → Actions**, then confirm.
 
@@ -330,7 +309,7 @@ On Linux/WSL, set `XDG_DATA_HOME` to override the default location.
 
 ## Menu bar panel (macOS)
 
-A **CS** status item whose click drops down the full interactive dashboard — the same TUI as `cswap`, in an embedded terminal, one click from anywhere. Arrow keys, `s` / `w` / `q`, the account menu, rules, themes: everything works as in a terminal. Click elsewhere to dismiss; the dashboard keeps running behind it and reopens instantly. Right-click **CS** to restart the dashboard or quit.
+A **CS** status item whose click drops down the full interactive dashboard — the same TUI as `cswap`, in an embedded terminal, one click from anywhere. Arrow keys, `s` / `w` / `q`, the account menu, themes: everything works as in a terminal. Click elsewhere to dismiss; the dashboard keeps running behind it and reopens instantly. Right-click **CS** to restart the dashboard or quit.
 
 ```bash
 cswap panel --install-service      # build (first time), put "CS" in the menu bar, start at login
@@ -383,7 +362,7 @@ Tool preferences live in `settings.json` in the backup root; `cswap config` read
 cswap config                              # list effective settings ("(default)" = not set)
 cswap config get autoswitch.threshold
 cswap config set autoswitch.threshold 80  # validated: rejects out-of-range values loudly
-cswap config set autoswitch.model Fable   # per-model switching (see "auto"); Fable,Opus for several
+cswap config set autoswitch.model fable   # count only the Fable weekly limit (see "auto"); default all
 cswap config set ui.inactiveCards mini    # dashboard: one-line rows for non-active accounts
 cswap config unset autoswitch.threshold   # back to the default
 cswap config path                         # where settings.json lives
@@ -404,8 +383,6 @@ cswap export backup.cswap --full             # Include full ~/.claude.json and c
 cswap import backup.cswap                    # Skips accounts that already exist
 cswap import backup.cswap --force            # Overwrite existing
 ```
-
-Each account travels with its alias and its [rule](#account-rules--limits-and-priorities) (priority, swap limit, hard limit), so a second machine gets the same switching behaviour for accounts it did not have yet. An account the destination already manages keeps the rule set there — even with `--force`, which replaces credentials, not preferences.
 
 The export file is plaintext JSON and, by default, carries only each account's own login — machine-shared MCP/plugin OAuth tokens and the device token stay on the source machine (`--full` keeps everything, for same-PC backups). If you need encryption, pipe through your tool of choice (e.g. `cswap export - | gpg -c > backup.gpg`).
 
