@@ -1,14 +1,16 @@
 """The claude-swap Textual application.
 
 Owns the snapshot poll loop and every mutating action (switch/add/remove),
-so the dashboard, the auto view, and the command palette all drive the same
-code paths. Blocking switcher work always runs in thread workers — the UI
-loop never touches file locks, keychain subprocesses, or the network.
+so the main screen and the auto view drive the same code paths. Blocking
+switcher work always runs in thread workers — the UI loop never touches file
+locks, keychain subprocesses, ssh, or the network.
+
+``snapshot`` is the accounts of the machine on screen: this one, or another
+machine read over ssh (machines.py). An action follows the machine on
+screen too: on another machine's tab, Switch switches that machine.
 """
 
 from __future__ import annotations
-
-import os
 
 import time
 from dataclasses import replace
@@ -23,12 +25,19 @@ from claude_swap import printer
 from claude_swap.models import AccountsSnapshot
 from claude_swap.snapshot_source import account_identity
 from claude_swap.settings import (
-    counted_models, load_settings, load_ui_settings, set_setting,
+    SETTING_SPECS,
+    counted_models,
+    format_setting_value,
+    load_settings,
+    load_ui_settings,
+    set_setting,
 )
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui.autoview import AutoScreen
-from claude_swap.tui.dashboard import DashboardScreen
 from claude_swap.tui.data import ActionResult, SnapshotSource, format_duration, run_action
+from claude_swap.tui.dialogs import ChoiceModal, OptionsForm, OptionsModal
+from claude_swap.tui.home import HELP_TEXT, HomeScreen
+from claude_swap.tui.machines import MachinesMixin
 from claude_swap.tui.modals import (
     AddTokenModal,
     ConfirmModal,
@@ -40,26 +49,12 @@ from claude_swap.tui.modals import (
 from claude_swap.tui.theme import CSWAP_DARK, CSWAP_LIGHT
 
 
-MAX_ACCOUNT_CARDS_ENV = "CSWAP_MAX_ACCOUNT_CARDS"
-
-
-def _max_account_cards_from_env(environ=None) -> int | None:
-    """Parse ``CSWAP_MAX_ACCOUNT_CARDS``; anything but a positive int is unset."""
-    raw = (os.environ if environ is None else environ).get(MAX_ACCOUNT_CARDS_ENV, "")
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        return None
-    return value if value > 0 else None
-
-
-class CswapApp(App):
+class CswapApp(MachinesMixin, App):
     """claude-swap interactive dashboard."""
 
     TITLE = "claude-swap"
     CSS_PATH = "cswap.tcss"
-    # No command palette: actions live in the dashboard's nested menu, in
-    # their own context — not in a global searchable list.
+    # No command palette: every action is a key named in the footer.
     ENABLE_COMMAND_PALETTE = False
     BINDINGS = [Binding("ctrl+t", "toggle_theme", "Theme")]
 
@@ -70,21 +65,27 @@ class CswapApp(App):
     # second.
     SNAPSHOT_AGE_NOTE_S = 60.0
 
+    #: The accounts of the machine on screen (see ``view``).
     snapshot: reactive[AccountsSnapshot | None] = reactive(None)
     refresh_status: reactive[str] = reactive("")
     busy: reactive[bool] = reactive(False)
+    #: The other machine on screen, by name; None is this machine.
+    view: reactive[str | None] = reactive(None)
+    #: Why the machine on screen could not be read, or "".
+    remote_error: reactive[str] = reactive("")
+    #: Bumped when the machine list, or a machine's reachability, changes.
+    machines_version: reactive[int] = reactive(0)
 
     def __init__(
         self,
         switcher: ClaudeAccountSwitcher,
         *,
         detected: str | None = None,
-        dashboard_type: type[DashboardScreen] | None = None,
     ) -> None:
         super().__init__()
         self.switcher = switcher
-        self._dashboard_type = dashboard_type
         self._detected = detected  # terminal background sensed pre-driver, or None
+        self._init_machines()
         self.source = SnapshotSource(switcher)
         self._store_only = False
         self._full_next = False
@@ -106,18 +107,9 @@ class CswapApp(App):
             self.threshold_pct = None
             self.routing_models = counted_models(None)
         try:
-            ui = load_ui_settings(switcher.backup_dir)
-            self._theme_name = ui.theme
-            # How the dashboard draws accounts other than the active login
-            # ("full" cards or one-line "mini" rows).
-            self.inactive_cards = ui.inactive_cards
+            self._theme_name = load_ui_settings(switcher.backup_dir).theme
         except Exception:
             self._theme_name = "auto"
-            self.inactive_cards = "full"
-        # Cap on full account cards the dashboard shows before its accounts
-        # panel scrolls. Set by the menu bar panel (panel.py), whose popover
-        # has a fixed height; unset (the terminal) means "show them all".
-        self.max_account_cards = _max_account_cards_from_env()
 
     def on_mount(self) -> None:
         self.register_theme(CSWAP_DARK)
@@ -126,11 +118,7 @@ class CswapApp(App):
         # We own the theme; $TEXTUAL_THEME is intentionally not honoured.
         self.theme = f"cswap-{resolved}"
         printer.set_theme(resolved)
-        from claude_swap.tui.browser import BrowserDashboardScreen
-        dashboard = self._dashboard_type or (
-            DashboardScreen if self.max_account_cards else BrowserDashboardScreen
-        )
-        self.push_screen(dashboard())
+        self.push_screen(HomeScreen())
         self.set_interval(self.POLL_INTERVAL_S, self._tick)
         self.set_interval(1.0, self._update_refresh_status)
         self._tick()
@@ -147,6 +135,9 @@ class CswapApp(App):
         """
         if self._store_only:
             self._start_store_refresh()
+        elif self._tick_remote(now=self._full_next):
+            # Another machine is on screen: it is read over ssh instead.
+            self._full_next = False
         elif not self._normal_refreshing:
             full, self._full_next = self._full_next, False
             self._start_normal_refresh(full=full)
@@ -206,13 +197,13 @@ class CswapApp(App):
         self._last_refresh_error = ""
         if generation >= self._applied_generation:
             self._applied_generation = generation
-            self.snapshot = snap
-        elif self.snapshot is not None:
+            self._local_snapshot = snap
+        elif self._local_snapshot is not None:
             # A later-started store repaint owns account metadata, but the
             # older worker may have completed a genuinely newer provider fetch.
             # SnapshotSource has already rejected per-account regressions, so
             # merge its canonical usage rows without restoring stale metadata.
-            current = self.snapshot
+            current = self._local_snapshot
             incoming = {acc.number: acc for acc in snap.accounts}
             accounts = tuple(
                 replace(acc, usage=other.usage)
@@ -223,11 +214,13 @@ class CswapApp(App):
                 else acc
                 for acc in current.accounts
             )
-            self.snapshot = replace(
+            self._local_snapshot = replace(
                 current,
                 accounts=accounts,
                 taken_at=max(current.taken_at, snap.taken_at),
             )
+        if self.view is None:
+            self.snapshot = self._local_snapshot
         self._update_refresh_status()
 
     def _update_refresh_status(self) -> None:
@@ -246,6 +239,9 @@ class CswapApp(App):
     def request_refresh(self, *, full: bool = False) -> None:
         if full:
             self._full_next = True
+        if self.view is not None:
+            # asked for, so the other machine is read now, not when next due
+            self._remote_read_at.pop(self.view, None)
         self._tick()
 
     def set_store_only(self, value: bool) -> None:
@@ -256,7 +252,9 @@ class CswapApp(App):
     def on_worker_state_changed(self, event) -> None:
         if event.state is not WorkerState.ERROR:
             return
-        if event.worker.group in {"refresh-normal", "refresh-store"}:
+        if event.worker.group == "refresh-remote":
+            self._remote_reading.clear()
+        elif event.worker.group in {"refresh-normal", "refresh-store"}:
             if event.worker.group == "refresh-normal":
                 self._normal_refreshing = False
                 self._normal_started_at = None
@@ -323,6 +321,47 @@ class CswapApp(App):
 
     # -- account operations ----------------------------------------------------
 
+    def _account(self, number: str):
+        """The account ``number`` on the machine on screen, or None."""
+        snap = self.snapshot
+        return next(
+            (a for a in (snap.accounts if snap else ()) if a.number == number), None
+        )
+
+    def open_t3(self, number: str | None = None) -> None:
+        """T3: set the highlighted account up as a provider, or change the
+        automatic sync. On another machine's tab only the first applies,
+        and it runs there."""
+        acc = self._account(number) if number else None
+        env = self.current_env
+        if env is not None:
+            if acc is None:
+                self.notify(
+                    f"T3 sync is set on the machine it runs on. Open cswap on {env.name}.",
+                    timeout=6,
+                )
+            else:
+                self.prepare_t3_account(acc.number)
+            return
+        if acc is None:
+            self.action_t3_settings()
+            return
+        label = acc.alias or acc.email
+        self.push_screen(
+            ChoiceModal(
+                "T3",
+                [
+                    ("prepare", f"Set up {label} as a provider in T3"),
+                    ("sync", "Automatic sync of every account…"),
+                ],
+            ),
+            lambda choice: (
+                self.prepare_t3_account(acc.number) if choice == "prepare"
+                else self.action_t3_settings() if choice == "sync"
+                else None
+            ),
+        )
+
     def action_t3_settings(self) -> None:
         from claude_swap.settings import load_t3_settings
         from claude_swap.t3_sync import status
@@ -355,6 +394,15 @@ class CswapApp(App):
         self._start_action("T3 account sync", save, show_output=True)
 
     def prepare_t3_account(self, number: str) -> None:
+        env = self.current_env
+        if env is not None:
+            self._start_action(
+                f"Set up account {number} in T3 on {env.name}",
+                partial(self.remote_call, env, ["t3", "prepare", number]),
+                show_output=True,
+            )
+            return
+
         def prepare():
             from claude_swap.t3 import prepare_provider, provider_setup_text
             print(provider_setup_text(prepare_provider(self.switcher, number)))
@@ -362,6 +410,13 @@ class CswapApp(App):
         self._start_action("Set up account in T3", prepare, show_output=True)
 
     def do_switch(self, number: str) -> None:
+        env = self.current_env
+        if env is not None:
+            self._start_action(
+                f"Switch {env.name} to account {number}",
+                partial(self.remote_call, env, ["switch", number]),
+            )
+            return
         self._start_action(
             f"Switch to account {number}",
             partial(self.switcher.switch_to, number, json_output=True),
@@ -376,57 +431,88 @@ class CswapApp(App):
     def do_toggle_disabled(self, number: str) -> None:
         """Hold the account out of auto-rotation, or return it — reads its
         current state from the live snapshot to pick the direction."""
-        snap = self.snapshot
-        acc = next(
-            (a for a in (snap.accounts if snap else ()) if a.number == number), None
-        )
+        acc = self._account(number)
         if acc is None:
             return
         target = not acc.disabled
         verb = "Disable" if target else "Enable"
+        env = self.current_env
+        if env is not None:
+            self._start_action(
+                f"{verb} account {number} on {env.name}",
+                partial(self.remote_call, env, [verb.lower(), number]),
+            )
+            return
         self._start_action(
             f"{verb} account {number}",
             partial(self.switcher.set_account_disabled, number, target),
         )
 
     def confirm_remove(self, number: str, email: str) -> None:
-        message = (f"Remove account {number} ({email})?\n\n"
-                   "Its stored credentials and config backup are deleted from this machine.")
+        env = self.current_env
+        where = env.name if env else "this machine"
+        message = (f"Remove account {number} ({email}) from {where}?\n\n"
+                   f"Its stored credentials and config backup are deleted from {where}.")
         self.push_screen(
             ConfirmModal(
                 message,
                 title="Remove account",
                 yes_label="Remove",
             ),
-            partial(self._on_remove_confirm, number),
+            partial(self._on_remove_confirm, env, number),
         )
 
-    def _on_remove_confirm(self, number: str, confirmed: bool | None) -> None:
-        if confirmed:
+    def _on_remove_confirm(self, env, number: str, confirmed: bool | None) -> None:
+        if not confirmed:
+            return
+        if env is not None:
+            # `cswap remove` asks before it deletes; the answer is the
+            # confirmation just given here.
             self._start_action(
-                f"Remove account {number}",
-                partial(self.switcher.remove_account, number, assume_yes=True),
+                f"Remove account {number} from {env.name}",
+                partial(self.remote_call, env, ["remove", number], input_text="y\n"),
             )
+            return
+        self._start_action(
+            f"Remove account {number}",
+            partial(self.switcher.remove_account, number, assume_yes=True),
+        )
 
-    def action_add_current(self) -> None:
+    def open_add(self) -> None:
+        """Both ways to add an account, in one short list."""
+        if self.current_env is not None:
+            self.notify(
+                f"To add an account to {self.view}, copy it there: go to this "
+                "machine's tab, highlight it and press c.",
+                timeout=7,
+            )
+            return
         self.push_screen(
-            ConfirmModal(
-                "Back up the current Claude Code login as a managed account?\n\n"
-                "If this account is already managed, its stored credentials "
-                "are refreshed in place.",
-                title="Add account",
-                yes_label="Add",
+            ChoiceModal(
+                "Add an account",
+                [
+                    ("login", "The account Claude Code is signed in to now"),
+                    ("token", "From a setup token or an API key…"),
+                ],
+                body="The first saves the login Claude Code holds right now. To add "
+                     "a different account, sign in to it in Claude Code first "
+                     "(claude /login), then come back here.",
             ),
-            self._on_add_confirm,
+            lambda choice: (
+                self.add_current_login() if choice == "login"
+                else self.action_add_token() if choice == "token"
+                else None
+            ),
         )
 
-    def _on_add_confirm(self, confirmed: bool | None) -> None:
-        if confirmed:
-            self._start_action(
-                "Add current login",
-                partial(self.switcher.add_account),
-                show_output=True,
-            )
+    def add_current_login(self) -> None:
+        """Back up the login Claude Code holds now as a managed account (an
+        account already managed has its stored credentials refreshed)."""
+        self._start_action(
+            "Add current login",
+            partial(self.switcher.add_account),
+            show_output=True,
+        )
 
     def action_add_token(self) -> None:
         self.push_screen(AddTokenModal(), self._on_token_form)
@@ -476,7 +562,49 @@ class CswapApp(App):
     def action_open_auto(self) -> None:
         if isinstance(self.screen, AutoScreen):
             return
+        # Auto-switch runs here and moves this machine's login.
+        self.set_view(None)
         self.push_screen(AutoScreen())
+
+    def open_help(self) -> None:
+        self.push_screen(OutputModal("Keys", HELP_TEXT))
+
+    # -- options ------------------------------------------------------------
+
+    def open_options(self) -> None:
+        spec = SETTING_SPECS["autoswitch.threshold"]
+        try:
+            loaded = load_settings(self.switcher.backup_dir)
+            model, threshold = loaded.model, loaded.threshold
+        except Exception:
+            model, threshold = "all", spec.default
+        self.push_screen(
+            OptionsModal(
+                model, threshold, self._theme_name, threshold_range=(spec.lo, spec.hi)
+            ),
+            self._on_options_form,
+        )
+
+    def _on_options_form(self, form: OptionsForm | None) -> None:
+        if form is None:
+            return
+        try:
+            set_setting(self.switcher.backup_dir, "autoswitch.model", form.model)
+            set_setting(
+                self.switcher.backup_dir,
+                "autoswitch.threshold",
+                format_setting_value(form.threshold),
+            )
+        except Exception as exc:
+            self.notify(f"Could not save the options: {exc}", severity="error")
+            return
+        # What the ★ and every bar's tick are drawn from.
+        self.routing_models = counted_models(form.model)
+        self.threshold_pct = form.threshold
+        if form.theme != self._theme_name:
+            self.apply_theme(form.theme)
+        self.notify("Options saved. A running `cswap auto` reads them on its next start.")
+        self.mutate_reactive(CswapApp.snapshot)  # redraw ★ and ticks with them
 
     # -- theme --------------------------------------------------------------
 

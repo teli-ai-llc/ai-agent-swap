@@ -189,22 +189,25 @@ class TestUiSettings:
         with pytest.raises(ConfigError, match="dark, light"):
             set_setting(tmp_path, "ui.theme", "purple")
 
-    def test_reads_auto_live_and_inactive_cards(self, tmp_path: Path):
-        settings_path(tmp_path).write_text(
-            json.dumps({"ui": {"autoLive": True, "inactiveCards": "mini"}})
-        )
-        assert load_ui_settings(tmp_path) == UiSettings(
-            theme="auto", auto_live=True, inactive_cards="mini"
-        )
+    def test_reads_auto_live(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(json.dumps({"ui": {"autoLive": True}}))
+        assert load_ui_settings(tmp_path) == UiSettings(theme="auto", auto_live=True)
 
     def test_bad_ui_values_fall_back_per_key(self, tmp_path: Path):
         # One bad value must not reset the good ones beside it.
         settings_path(tmp_path).write_text(json.dumps({
-            "ui": {"theme": "light", "autoLive": "yes", "inactiveCards": "huge"},
+            "ui": {"theme": "light", "autoLive": "yes"},
         }))
-        assert load_ui_settings(tmp_path) == UiSettings(
-            theme="light", auto_live=False, inactive_cards="full"
+        assert load_ui_settings(tmp_path) == UiSettings(theme="light", auto_live=False)
+
+    def test_a_removed_ui_setting_in_an_old_file_is_ignored(self, tmp_path: Path):
+        # ui.inactiveCards belonged to the dashboard the account table replaced.
+        settings_path(tmp_path).write_text(
+            json.dumps({"ui": {"theme": "light", "inactiveCards": "mini"}})
         )
+        assert load_ui_settings(tmp_path) == UiSettings(theme="light")
+        with pytest.raises(ConfigError):
+            set_setting(tmp_path, "ui.inactiveCards", "mini")
 
     def test_set_and_unset_auto_live(self, tmp_path: Path):
         assert set_setting(tmp_path, "ui.autoLive", "true") is True
@@ -213,11 +216,6 @@ class TestUiSettings:
         assert load_ui_settings(tmp_path).auto_live is True
         assert unset_setting(tmp_path, "ui.autoLive") is True
         assert load_ui_settings(tmp_path).auto_live is False
-
-    def test_set_inactive_cards_validates_choice(self, tmp_path: Path):
-        assert set_setting(tmp_path, "ui.inactiveCards", "mini") == "mini"
-        with pytest.raises(ConfigError, match="full, mini"):
-            set_setting(tmp_path, "ui.inactiveCards", "huge")
 
 
 class TestSettingSpecs:

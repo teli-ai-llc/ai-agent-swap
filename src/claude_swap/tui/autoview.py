@@ -81,7 +81,7 @@ class AutoScreen(Screen):
     BINDINGS = [
         Binding("l", "toggle_live", "Go live / dry-run"),
         Binding("t", "adjust_threshold", "Threshold"),
-        Binding("m", "cycle_model", "Model limit"),
+        Binding("m", "cycle_model", "All models / Fable"),
         Binding("i", "app.t3_settings", "T3 sync"),
         Binding("left", "threshold_step(-1)", "-1%"),
         Binding("right", "threshold_step(1)", "+1%"),
@@ -222,8 +222,12 @@ class AutoScreen(Screen):
         if self._settings.threshold != self._configured_threshold:
             text.append(" (session)", style=palette.muted)
         text.append(f" · poll every {self._settings.interval_seconds:.0f}s")
-        text.append(" · model limit ")
-        text.append(model_choice(self._settings.model), style=palette.accent)
+        text.append(" · watches ")
+        text.append(
+            "only Fable's limit" if model_choice(self._settings.model) == "fable"
+            else "every model's limit",
+            style=palette.accent,
+        )
         if self._adjusting:
             text.append("   ← → adjust · enter done", style=palette.muted)
         self.query_one("#auto-summary", Static).update(text)

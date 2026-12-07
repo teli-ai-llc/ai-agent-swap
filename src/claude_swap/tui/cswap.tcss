@@ -1,23 +1,21 @@
-/* claude-swap TUI — flat, low-chrome dark layout.
-   Colors come from the registered "cswap-dark" theme (theme.py); this file
-   only handles layout, spacing, and the few component states. */
+/* claude-swap TUI — flat, low-chrome layout.
+   Colors come from the registered themes (theme.py); this file only handles
+   layout, spacing, and the few component states. */
 
 Screen {
     background: $background;
 }
 
-/* The terminal account browser keeps a fixed-size header and detail area;
-   the roster receives the remaining height, however many accounts exist. */
-#browser-heading {
+/* The main screen keeps a fixed-size top and detail area; the account
+   table gets the remaining height, however many accounts there are. */
+#machine-bar {
     height: 1;
     margin: 1 3 0 3;
-    color: $primary;
-    text-style: bold;
 }
 
-#browser-summary {
+#home-summary {
     height: 2;
-    padding: 0 3;
+    margin: 1 3 1 3;
     color: $secondary;
 }
 
@@ -40,7 +38,7 @@ Screen {
     text-style: bold;
 }
 
-#browser-empty {
+#home-empty {
     height: auto;
     padding: 1 3;
     color: $secondary;
@@ -59,88 +57,13 @@ Screen {
     height: auto;
 }
 
-BrowserDashboardScreen #menu {
-    height: 10;
-    max-height: 45%;
-    padding: 0 3;
-}
-
-/* -- accounts panel (the always-visible monitor) --------------------------- */
-
-#accounts-scroll {
-    height: auto;
-    padding: 1 3;
-    background: $background;
-    border-bottom: solid $panel;
-    scrollbar-size-vertical: 1;
-}
-
-#accounts-panel {
-    height: auto;
-}
+/* -- auto screen ---------------------------------------------------------- */
 
 #auto-active-panel {
     height: auto;
     padding: 1 3 0 3;
     background: $background;
 }
-
-/* -- dashboard menu ----------------------------------------------------------- */
-
-#menu-title {
-    height: 1;
-    margin-top: 1;
-    padding: 0 3;
-    color: $secondary;
-}
-
-#menu, #accounts {
-    background: $background;
-    padding: 1 2 0 1;
-    scrollbar-size-vertical: 1;
-}
-
-#menu:focus, #accounts:focus {
-    background-tint: $foreground 0%;
-}
-
-#menu ListItem, #accounts ListItem {
-    background: transparent;
-    padding: 0 1;
-    border-left: thick $background;
-}
-
-#accounts ListItem {
-    margin-bottom: 1;
-}
-
-#menu ListItem.-highlight,
-#menu:focus ListItem.-highlight,
-#accounts ListItem.-highlight,
-#accounts:focus ListItem.-highlight {
-    color: $foreground;
-    background: $surface;
-    text-style: none;
-    border-left: thick $primary;
-}
-
-#accounts ListItem.flash {
-    background: $panel;
-}
-
-MenuItem Static { color: $foreground; }
-MenuItem Static.menu-item-muted { color: $secondary; }
-
-/* -- switch / watch screens --------------------------------------------------- */
-
-#list-title {
-    height: 1;
-    margin-top: 1;
-    padding: 0 3;
-    color: $secondary;
-}
-
-/* -- auto screen ---------------------------------------------------------- */
 
 #auto-top {
     height: auto;
@@ -187,7 +110,8 @@ MenuItem Static.menu-item-muted { color: $secondary; }
 
 /* -- modals ----------------------------------------------------------------- */
 
-ConfirmModal, AddTokenModal, OutputModal, T3SyncModal {
+ConfirmModal, AddTokenModal, OutputModal, T3SyncModal,
+ChoiceModal, CopyModal, MachinesModal, OptionsModal {
     align: center middle;
     background: $background 60%;
 }
@@ -275,4 +199,92 @@ T3SyncModal Checkbox, T3SyncModal Input {
 
 AddTokenModal Input {
     margin-bottom: 1;
+}
+
+/* -- dialogs of the main screen (dialogs.py) --------------------------------- */
+
+CopyModal .modal-box, OptionsModal .modal-box {
+    max-height: 95%;
+    scrollbar-size-vertical: 1;
+}
+
+.modal-label {
+    color: $foreground;
+    text-style: bold;
+}
+
+.modal-note {
+    color: $secondary;
+    margin-bottom: 1;
+}
+
+/* Lists and choices inside a dialog sit on the dialog's own surface. */
+.modal-box RadioSet, .modal-box OptionList, .modal-box ListView {
+    width: 100%;
+    height: auto;
+    border: none;
+    background: $surface;
+    padding: 0 1;
+    margin-bottom: 1;
+}
+
+.modal-box ListView {
+    max-height: 8;
+}
+
+.modal-box ListItem {
+    background: transparent;
+    padding: 0 1;
+}
+
+.modal-box ListView:focus ListItem.-highlight,
+.modal-box ListItem.-highlight {
+    background: $panel;
+    color: $foreground;
+    text-style: none;
+}
+
+.modal-box OptionList > .option-list--option-highlighted {
+    background: $primary;
+    color: $background;
+    text-style: bold;
+}
+
+.modal-box Checkbox {
+    border: none;
+    background: $surface;
+    padding: 0 1;
+}
+
+.modal-box Checkbox:focus, .modal-box RadioSet:focus-within {
+    background: $panel;
+}
+
+#machine-form, #opt-threshold-row {
+    height: auto;
+    margin-bottom: 1;
+}
+
+#machine-host {
+    width: 2fr;
+}
+
+#machine-name {
+    width: 1fr;
+    margin-left: 1;
+}
+
+#opt-threshold {
+    width: 14;
+}
+
+#opt-threshold-row .modal-note {
+    width: 1fr;
+    height: 3;
+    padding: 1 0 0 1;
+    margin-bottom: 0;
+}
+
+.modal-output {
+    max-height: 24;
 }

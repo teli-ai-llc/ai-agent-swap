@@ -1,4 +1,4 @@
-"""Shared render widgets: usage bars, account cards, and the accounts panel.
+"""Shared render pieces: usage bars, the account card, and the accounts panel.
 
 ``bar_cells``/``usage_bar`` are custom renderers rather than Textual's
 ``ProgressBar`` because the design needs three things the stock widget
@@ -14,7 +14,7 @@ import time
 from typing import TYPE_CHECKING
 
 from rich.text import Text
-from textual.widgets import ListItem, Static
+from textual.widgets import Static
 
 from claude_swap import oauth, pace, recommend
 from claude_swap.json_output import USAGE_API_KEY
@@ -320,70 +320,10 @@ def account_card_text(
     return text
 
 
-def mini_account_text(
-    acc: AccountSnapshot, now: float, *, palette: Palette = Palette.DARK,
-    pick: bool = False,
-) -> Text:
-    """One minimized line for an inactive account.
-
-    ``2  work@acme.dev [personal]   Fable 92% (2d 13h) · 7d 63% (3d 4h)`` —
-    severity-colored pcts, each with its reset countdown, and a maxed
-    per-model window as ``Fable 100% (!)``. Sentinel states show their label
-    instead. ``pick`` marks the recommended account with a ★.
-    """
-    text = Text(no_wrap=True, overflow="ellipsis")
-    if pick:
-        text.append(f"★{acc.number:>2} ", style=f"bold {palette.sev_ok}")
-    else:
-        text.append(f"{acc.number:>2}  ", style=f"bold {palette.muted}")
-    if acc.alias:
-        text.append(acc.alias, style=f"bold {palette.accent}")
-        text.append(f" ({acc.email})", style=palette.foreground)
-    else:
-        text.append(acc.email, style=palette.foreground)
-    text.append(f"  [{acc.display_tag}]", style=palette.muted)
-    if acc.disabled:
-        text.append("  (disabled)", style=palette.muted)
-    text.append("   ")
-
-    sentinel = acc.usage.sentinel
-    if sentinel is not None:
-        style = palette.muted if sentinel == USAGE_API_KEY else palette.sev_warn
-        text.append(data.sentinel_label(sentinel), style=style)
-        return text
-
-    last_good, _ = recommend.project_resets(acc.usage.last_good, now)
-    fetched_at = acc.usage.fetched_at
-    stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
-    parts = 0
-    for key, label, window in oauth.display_windows(last_good):
-        pct = float(window["pct"])
-        if parts:
-            text.append(" · ", style=palette.track)
-        color = palette.severity(pct)
-        text.append(f"{label} ", style=palette.muted)
-        text.append(f"{pct:.0f}%", style=f"{color} dim" if stale else color)
-        countdown = data.reset_countdown(window, now)
-        if countdown:
-            text.append(f" ({countdown})", style=palette.muted)
-        if key == "scoped" and pct >= 100:
-            text.append(" (!)", style=palette.sev_crit)
-        elif pct < 100:
-            result = pace.compute_pace(window, fetched_at=fetched_at)
-            if result and result.ahead:
-                text.append(" (ahead)", style=palette.sev_warn)
-        parts += 1
-    if not parts:
-        text.append("usage unknown", style=palette.muted)
-    return text
-
-
 class AccountsPanel(Static):
-    """Static account overview, in slot order: every account as a full card
-    (bars, reset times, per-model rows) with the active one marked — or, with
-    ``ui.inactiveCards = mini``, the inactive ones as one-line minis. The
-    dashboard's — and with ``show_inactive=False`` the auto screen's (active
-    account only) — always-visible monitor."""
+    """The account in use as a full card (bars, reset times, per-model rows):
+    the auto-switch screen's always-visible monitor. ``show_inactive=True``
+    draws every account, in slot order."""
 
     def __init__(self, *, show_inactive: bool = True, id: str | None = None) -> None:
         super().__init__(id=id)
@@ -400,86 +340,18 @@ class AccountsPanel(Static):
         if snap is None:
             return Text("loading…", style=palette.muted)
         if not snap.accounts:
-            return Text(
-                "No managed accounts yet.\n"
-                "Use the menu below: Add account — from your current "
-                "Claude Code login, or from a setup-token / API key.",
-                style=palette.muted,
-            )
+            return Text("No accounts yet.", style=palette.muted)
         now = time.time()
         width = (self.size.width or 80) - 2
-        blocks: list[Text] = []
-        minis = getattr(app, "inactive_cards", "full") == "mini"
         picked, outlooks = best_pick(app, snap, now)
-        for acc in snap.accounts:
-            if not acc.is_active and not self._show_inactive:
-                continue
-            is_pick = acc.number == picked
-            if acc.is_active or not minis:
-                blocks.append(
-                    account_card_text(
-                        acc, width, threshold=app.threshold_pct, now=now,
-                        palette=palette,
-                        pick=pick_reason(picked, outlooks, now) if is_pick else None,
-                    )
-                )
-            else:
-                blocks.append(
-                    mini_account_text(acc, now, palette=palette, pick=is_pick)
-                )
+        blocks = [
+            account_card_text(
+                acc, width, threshold=app.threshold_pct, now=now, palette=palette,
+                pick=pick_reason(picked, outlooks, now) if acc.number == picked else None,
+            )
+            for acc in snap.accounts
+            if acc.is_active or self._show_inactive
+        ]
         if not blocks:
-            return Text("no active managed login", style=palette.muted)
-        text = Text()
-        previous_multiline = False
-        for i, block in enumerate(blocks):
-            multiline = "\n" in block.plain
-            if i:
-                # breathe around expanded cards
-                text.append("\n\n" if (multiline or previous_multiline) else "\n")
-            text.append(block)
-            previous_multiline = multiline
-        return text
-
-
-class AccountCard(Static):
-    """One account rendered full-size (used by the switch screen's list)."""
-
-    def __init__(self, acc: AccountSnapshot, *, threshold: float | None = None) -> None:
-        super().__init__()
-        self._acc = acc
-        self._threshold = threshold
-
-    def set_account(self, acc: AccountSnapshot) -> None:
-        self._acc = acc
-        self.refresh(layout=True)
-
-    def render(self) -> Text:
-        return account_card_text(
-            self._acc, self.size.width or 80, threshold=self._threshold,
-            palette=Palette.from_theme(self.app.current_theme),
-        )
-
-
-class AccountItem(ListItem):
-    """ListView row wrapping an :class:`AccountCard`; remembers its slot."""
-
-    def __init__(self, acc: AccountSnapshot) -> None:
-        super().__init__(AccountCard(acc))
-        self.number = acc.number
-        self.email = acc.email
-
-    def set_account(self, acc: AccountSnapshot) -> None:
-        self.number = acc.number
-        self.email = acc.email
-        self.query_one(AccountCard).set_account(acc)
-
-
-class MenuItem(ListItem):
-    """One menu row: a label plus an action id the screen dispatches on."""
-
-    def __init__(self, label: str, action_id: str, *, muted: bool = False) -> None:
-        item = Static(label, markup=False)
-        if muted:
-            item.add_class("menu-item-muted")
-        super().__init__(item)
-        self.action_id = action_id
+            return Text("no account is in use", style=palette.muted)
+        return Text("\n\n").join(blocks)

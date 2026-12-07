@@ -73,15 +73,11 @@ class UiSettings:
     ``theme`` selects the TUI/CLI color theme; ``auto`` follows terminal-
     background detection. ``auto_live`` makes the TUI's auto-switch view open
     live (switching) instead of dry-run — the view sets it once the user has
-    confirmed going live, so a reopen keeps that choice. ``inactive_cards``
-    picks how the dashboard draws accounts other than the active login:
-    ``full`` (every window as a bar with its reset time, same as the active
-    card) or ``mini`` (one line of percentages).
+    confirmed going live, so a reopen keeps that choice.
     """
 
     theme: str = "auto"
     auto_live: bool = False
-    inactive_cards: str = "full"
 
 
 @dataclass(frozen=True)
@@ -161,10 +157,6 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "ui", "autoLive", "auto_live", "bool",
             help="TUI auto-switch view opens live (switching) instead of dry-run",
-        ),
-        SettingSpec(
-            "ui", "inactiveCards", "inactive_cards", "choice", choices=("full", "mini"),
-            help="Dashboard rows for non-active accounts: full cards or one-line minis",
         ),
         SettingSpec("t3", "autoSync", "auto_sync", "bool",
                     help="Automatically add/remove cswap accounts in T3's provider list"),

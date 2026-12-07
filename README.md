@@ -115,7 +115,7 @@ cswap auto --dry-run           # log what it would do, never switch
 - Usage polling is adaptive — a couple of accounts per check, busy alternates watched more closely, and exhausted ones checked about every ten minutes (or slower after 429s) — so API traffic stays flat no matter how many accounts you manage.
 - It fails safe: if a usage check errors it keeps trusting the last-known numbers while retries back off, and an expired token on an idle machine makes it hold rather than fail over (Claude Code refreshes the token on your next message).
 - An account whose refresh token has died is quarantined and reported until you either log in with it and re-run `cswap add --slot N`, or replace its stored credentials from a known-good export — a plain `cswap import backup.cswap` replaces dead-token slots on its own (`--force` is still required to replace other existing accounts; note a stale export can carry an already-superseded token). API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
-- To hold an account out of rotation yourself — a work account you don't want touched, one you're resting — run `cswap disable <num|email>`; `cswap enable <num|email>` puts it back. Disabled accounts are skipped by auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies, but stay fully managed and remain a valid explicit `cswap switch <num|email>` target. They show a `(disabled)` marker in `cswap list`, in the [TUI](#interactive-dashboard-tui), and in the [menu bar](#menu-bar-macos) — both of which also let you toggle the state in place (TUI: menu → *Disable / enable account…*; menu bar: *Disable / enable account*).
+- To hold an account out of rotation yourself — a work account you don't want touched, one you're resting — run `cswap disable <num|email>`; `cswap enable <num|email>` puts it back. Disabled accounts are skipped by auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies, but stay fully managed and remain a valid explicit `cswap switch <num|email>` target. They show a `(disabled)` marker in `cswap list`, in the [TUI](#interactive-dashboard-tui), and in the [menu bar](#menu-bar-macos) — both of which also let you toggle the state in place (TUI: `d` on the highlighted account; menu bar: *Disable / enable account*).
 - **Which limits count** (`--model`, or `cswap config set autoswitch.model`): besides the account-wide 7-day window, `all` (the default) counts every per-model weekly limit an account reports, and `fable` counts only the Fable one. The weekly per-model limit is usually the one you hit first, so auto-switch leaves an account whose model quota is spent even while its 7-day window still has room. `cswap switch --strategy best|next-available` takes the same `--model fable|all`.
 
 For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked — no viable target), and `--json` emits one JSON event per line:
@@ -176,25 +176,76 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 ### Interactive dashboard (TUI)
 
-Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, and the auto-switcher, all keyboard-driven. Works on macOS, Linux, and Windows.
+Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, copying logins to another machine, and the auto-switcher, all keyboard-driven. Works on macOS, Linux, and Windows.
 
-The terminal dashboard uses a searchable table, with one row per account and full usage details for the selected row.
+It is one screen: a table with one row per account, and the full usage of the highlighted row under it. Every action is a key named in the footer; there is no menu to open.
 
-Use the arrow keys to select an account, **Enter** or **s** to switch, **/** to search, and **m** for actions on the selected account. Each usage cell shows how much is used and how long until that window resets (`47% · 2h 13m`); full reset times and per-model quotas live in the selected account's detail area. An asterisk beside a percentage marks a reading older than five minutes (inactive accounts are polled every 5–10 minutes) — still the best number known, shown for reference. A window whose reset time has passed reads `0% · just reset` until the next check confirms it.
+| Key | What it does |
+|---|---|
+| `↑` `↓` (or `j` `k`) | move |
+| `Enter` | switch to the highlighted account |
+| `/` | search. Plain text is found anywhere in the number, alias, email or organization; with a `*` it is a wildcard over emails and aliases (`m*`, `*@gmail*`). `Esc` clears it |
+| `a` | add an account: the login Claude Code holds now, or a setup token / API key |
+| `x` (or `Delete`) | remove the highlighted account, after a confirmation |
+| `d` | leave the highlighted account out of auto-switch, or put it back |
+| `t` | T3: set the highlighted account up as a provider, or turn on automatic sync |
+| `Tab` / `Shift+Tab` | next / previous machine (see [Other machines](#other-machines)) |
+| `Space`, `Ctrl+A` | mark the highlighted account, or every account shown |
+| `c` | copy the marked accounts (or the highlighted one) to another machine |
+| `e` | add, remove or test machines |
+| `g` | the auto-switch view |
+| `o` | options: which limits auto-switch watches (every model's, or only Fable's), when it moves on, and the theme |
+| `?` | every key, on one page |
+| `q` | quit |
 
-**★ Best pick.** The account auto-switch would choose right now is starred in the table, the cards, `cswap list`, `cswap list --compact`, the auto-switch view's *Next best* list and the menu bar, with the reason (`62% left this week · resets in 1d 4h`). Accounts that cannot be picked say why and when they're back (`Fable limit · back in 22h`). The menu bar's *Switch to best* names its target before you click it.
+Each usage cell shows how much is used and how long until that window resets (`47% · 2h 13m`); full reset times and per-model quotas live in the highlighted account's detail area. An asterisk beside a percentage marks a reading older than five minutes (inactive accounts are polled every 5–10 minutes) — still the best number known, shown for reference. A window whose reset time has passed reads `0% · just reset` until the next check confirms it.
 
-**Reading the bars.** Every bar carries a white `│` at the share of its window that has already gone by: fill past that mark means the account is being used faster than an even pace. The yellow `┃` is the auto-switch point.
+**★ Best pick.** The account auto-switch would choose right now is starred in the table, `cswap list`, `cswap list --compact`, the auto-switch view's *Next best* list and the menu bar, with the reason (`62% left this week · resets in 1d 4h`). Accounts that cannot be picked say why and when they're back (`Fable limit · back in 22h`). The menu bar's *Switch to best* names its target before you click it.
 
-To remove a local account, select it and press **Delete**, or choose **Remove selected account locally** under **m → Actions**, then confirm.
+**Reading the bars.** Every bar carries a white `│` at the share of its window that has already gone by: fill past that mark means the account is being used faster than an even pace. The yellow `┃` is where auto-switch moves on.
 
-The macOS menu bar panel shows this same account table. In the auto-switch view, `t` sets the threshold, `m` cycles the per-model limit (off → Fable → all), and `l` goes live; all three are saved, so the view reopens the way you left it. The engine in that view runs only while the view is open — for always-on switching use `cswap auto` or the menu bar.
+The macOS menu bar panel shows this same screen. In the auto-switch view, `t` sets the threshold, `m` switches between every model's limit and only Fable's, and `l` goes live; all three are saved, so the view reopens the way you left it. The engine in that view runs only while the view is open — for always-on switching use `cswap auto` or the menu bar.
 
 For a compact CLI roster, use `cswap list --compact`. Add `--search TEXT` to find an account; it also works with `--json`.
 
+### Other machines
+
+cswap can reach another computer that also runs cswap, over ssh, to show its accounts and to copy logins either way. Nothing is written to a file on either machine: the login travels through the ssh connection.
+
+Add the machine once, by the name you would give `ssh`:
+
+```bash
+cswap env add teli                      # an ssh host; its name defaults to the host
+cswap env add me@10.0.0.7 --name studio
+cswap env                               # list the machines
+cswap env check                         # test each one and show its cswap version
+cswap env teli                          # the accounts on teli
+cswap env remove teli                   # forget it (nothing on that machine changes)
+```
+
+Then copy logins:
+
+```bash
+cswap send teli                 # every account, from this machine to teli
+cswap send teli 'm*'            # the accounts whose email or alias starts with m
+cswap send teli '*@gmail*' 9    # the gmail accounts, and slot 9
+cswap fetch teli 'm*'           # the other way: from teli to this machine
+cswap send teli 'm*' --force    # replace them if they are already there
+cswap send teli --dry-run       # list what would be copied; copy nothing
+```
+
+- **Which accounts.** With a `*`, a pattern is matched against emails and aliases, ignoring case. Without one it must be the account exactly: a slot number, an alias or a full email, so a bare `m` matches nothing rather than too much. No pattern means every account. Quote a pattern with a `*` so the shell leaves it alone.
+- **Accounts already there** are skipped, unless their saved login on the receiving machine has stopped working; `--force` replaces them.
+- A machine you have not added works too: `cswap send somehost` treats the name as an ssh host.
+- The other machine needs `cswap` on its `PATH` (or in `~/.local/bin`) and a way in over ssh that does not need a password typed each time for the dashboard (a key or an agent).
+
+In the dashboard, each machine gets a tab; `Tab` moves between them. On another machine's tab the table shows that machine's accounts, and `Enter`, `d` and `x` act there. To copy, mark accounts with `Space` and press `c`: from this machine's tab they go to the machine you pick, and from another machine's tab they come here.
+
+One login in use on two machines at once can sign one of them out: each refresh replaces the token, and the machine holding the old one is left behind. Copy a login to move it, or to put a spare account on a machine that will be the only one using it.
+
 ### Use cswap accounts in T3
 
-For automatic account discovery, open **Actions → T3 account sync** in the terminal dashboard, or press **i** in the auto-switch view. Enable **Automatically sync all accounts to T3** and save. cswap adds named Claude providers for your accounts, updates their names/profiles, and removes its provider entries when accounts leave your cswap roster. Providers you configured manually are preserved.
+For automatic account discovery, press **t** in the terminal dashboard and choose **Automatic sync of every account**, or press **i** in the auto-switch view. Enable **Automatically sync all accounts to T3** and save. cswap adds named Claude providers for your accounts, updates their names/profiles, and removes its provider entries when accounts leave your cswap roster. Providers you configured manually are preserved.
 
 The same setting is available from the CLI:
 
@@ -212,7 +263,7 @@ The target is T3's watched `~/.t3/userdata/settings.json` file (or `$T3CODE_HOME
 
 Provider names use the account's full email address, so its identity stays clear even if you rename its cswap alias. Existing generated names are updated on the next sync, including paused entries. The active default login is labeled **email@example.com · active** and follows `cswap switch`. Other accounts use isolated cswap session profiles. When an account becomes the default login, an existing pinned provider for it is paused; use the entry marked **active** while it is the default. Its pinned provider is re-enabled when it is no longer the default. This avoids preparing a second copy of the active credential. If a profile cannot be prepared, the sync report identifies that account, keeps an existing provider entry paused, and retries on a later pass. API-key profiles are not supported yet. Existing T3 conversations are not deleted when a provider is removed, but they need an available compatible provider to continue.
 
-For manual setup of a single account, choose **Set up this account in T3** from the terminal dashboard's selected-account actions, or run:
+For manual setup of a single account, highlight it in the terminal dashboard and press **t**, or run:
 
 ```bash
 cswap t3 prepare work
@@ -270,6 +321,9 @@ cswap alias                     # List all aliases
 cswap move 2 1                  # Assign an account to a slot (relocates to an empty slot, swaps if taken)
 cswap unclaimed                 # List stashed credential entries (slot + why they were stashed)
 cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with /login + `cswap add`)
+cswap env                       # Other machines running cswap (see "Other machines")
+cswap send teli 'm*'            # Copy logins to another machine over ssh
+cswap fetch teli                # Copy logins from another machine to this one
 cswap tui                       # Interactive dashboard (also: bare `cswap`)
 cswap panel                     # macOS: the dashboard as a menu bar drop-down (foreground)
 cswap panel --install-service   # macOS: keep "CS" in the menu bar, start at login
@@ -303,13 +357,13 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 | macOS | macOS Keychain | `~/.claude-swap-backup/` |
 | Linux / WSL | File-based (inside the backup directory, under `credentials/`) | `${XDG_DATA_HOME:-~/.local/share}/claude-swap/` |
 
-Session-mode profiles (`cswap run`) live under the backup directory in `sessions/`. Tool preferences (`settings.json`) and auto-switch state (`autoswitch_state.json` — cooldown and quarantined accounts; delete it to reset) live in the backup directory root.
+Session-mode profiles (`cswap run`) live under the backup directory in `sessions/`. Tool preferences (`settings.json`), the list of [other machines](#other-machines) (`environments.json` — names and ssh hosts only) and auto-switch state (`autoswitch_state.json` — cooldown and quarantined accounts; delete it to reset) live in the backup directory root.
 
 On Linux/WSL, set `XDG_DATA_HOME` to override the default location.
 
 ## Menu bar panel (macOS)
 
-A **CS** status item whose click drops down the full interactive dashboard — the same TUI as `cswap`, in an embedded terminal, one click from anywhere. Arrow keys, `s` / `w` / `q`, the account menu, themes: everything works as in a terminal. Click elsewhere to dismiss; the dashboard keeps running behind it and reopens instantly. Right-click **CS** to restart the dashboard or quit.
+A **CS** status item whose click drops down the full interactive dashboard — the same TUI as `cswap`, in an embedded terminal, one click from anywhere. Arrow keys, `Enter` to switch, `/` to search, the machine tabs, themes: everything works as in a terminal. Click elsewhere to dismiss; the dashboard keeps running behind it and reopens instantly. Right-click **CS** to restart the dashboard or quit.
 
 ```bash
 cswap panel --install-service      # build (first time), put "CS" in the menu bar, start at login
@@ -363,7 +417,6 @@ cswap config                              # list effective settings ("(default)"
 cswap config get autoswitch.threshold
 cswap config set autoswitch.threshold 80  # validated: rejects out-of-range values loudly
 cswap config set autoswitch.model fable   # count only the Fable weekly limit (see "auto"); default all
-cswap config set ui.inactiveCards mini    # dashboard: one-line rows for non-active accounts
 cswap config unset autoswitch.threshold   # back to the default
 cswap config path                         # where settings.json lives
 ```
@@ -374,7 +427,7 @@ cswap config path                         # where settings.json lives
 
 ### Backup and migration
 
-Move account data between machines or back it up:
+Back account data up to a file, or move it by hand. To copy logins straight to another machine over ssh, see [Other machines](#other-machines).
 
 ```bash
 cswap export backup.cswap                    # All accounts to a file
